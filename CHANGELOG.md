@@ -11,7 +11,7 @@
   the model file. No metadata, or no variant word on either side, says nothing.
 - `list_models(metadata_for=)` on a LoRA adds a `lora_manager` block when LoRA
   Manager is installed: Civitai base model, trigger words, usage tips and the
-  author's description, led by any "recommended" settings.
+  author's description (as `author_text`, labelled third-party data), led by any "recommended" settings.
 - `organize_workflow(layout="nudge")` moves only overlapping nodes, each by the
   shorter of a move right or down that lands clear, and leaves the rest of a
   hand-made layout alone. The overlap lint points at it.
