@@ -967,7 +967,7 @@ class Workflow:
         if node.type == PRIMITIVE_TYPE:
             self._set_primitive_widget(node, input_name, value, object_info)
             return
-        names = w.saved_widget_names(node.properties, node.widgets_values)
+        names = w.saved_widget_names(node.properties, node.widgets_values, node.type)
         if names is not None and input_name in names:
             values = node.widgets_values
             values[names.index(input_name)] = value
@@ -1040,7 +1040,7 @@ class Workflow:
         """LoRA Manager names the node's text tags but its loras list keeps
         switched off - they won't load. Empty for any other node."""
         node = self.nodes[node_id]
-        names = w.saved_widget_names(node.properties, node.widgets_values)
+        names = w.saved_widget_names(node.properties, node.widgets_values, node.type)
         if not names or "loras" not in names:
             return []
         text = next(
@@ -1318,7 +1318,7 @@ class Workflow:
                 node.type, node.widgets_values, object_info, socket_names
             )
             schema = object_info[node.type]
-            if names := w.saved_widget_names(node.properties, node.widgets_values):
+            if names := w.saved_widget_names(node.properties, node.widgets_values, node.type):
                 declared = {name for name, _ in w._iter_schema_inputs(schema)}
                 named_widgets = {
                     **named_widgets,

@@ -41,15 +41,16 @@ from .comfy.progress import ProgressTracker, execution_error
 from .comfy.registry import RegistryClient, RegistryUnavailableError
 from .config import Config, load_config
 from .graph.annotate import annotate
-from .graph.layout import nudge_overlaps
+from .graph.layout import is_text_display, nudge_overlaps
 from .graph.lint import group_findings, lint, resolution_nodes
-from .graph.lorabase import lora_targets, variant_mismatch
+from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
+    executed_ids,
     validate,
     widget_type_problem,
 )
@@ -627,6 +628,12 @@ def _summary(workflow_id: str, wf: Workflow) -> dict[str, Any]:
                 # notes/reroutes/primitives are UI-only: kept in the graph and
                 # saved, but never sent to /prompt
                 **({"virtual": True} if n.type in VIRTUAL_TYPES else {}),
+                # a Show Text node saves what it showed in the last browser run
+                **(
+                    {"widgets_from": "last browser run, not this graph"}
+                    if n.widgets_values and is_text_display(n.type) and any(s.link is not None for s in n.inputs)
+                    else {}
+                ),
                 **(
                     {"subgraph": subgraphs[n.type].get("name", n.type)}
                     if n.type in subgraphs
@@ -891,8 +898,9 @@ async def _lora_base_findings(wf: Workflow, object_info: dict[str, Any]) -> list
         if path not in _LORA_BASE_CACHE:
             try:
                 meta = await _client().get_model_metadata("loras", path)
-                base = meta.get("ss_base_model_version")
-                _LORA_BASE_CACHE[path] = base if isinstance(base, str) else None
+                found = training_base(meta) if isinstance(meta, dict) else None
+                # a checkpoint path or urn: the file name is what identifies it
+                _LORA_BASE_CACHE[path] = found.replace("\\", "/").rsplit("/", 1)[-1] if found else None
             except Exception:  # no metadata is not a finding
                 _LORA_BASE_CACHE[path] = None
         base = _LORA_BASE_CACHE[path]
@@ -933,10 +941,16 @@ async def _lora_manager_info(name: str) -> dict[str, Any] | None:
         str(part) for part in (civ.get("description"), (civ.get("model") or {}).get("description")) if part
     )
     text = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", text))).strip()
-    # the settings an author recommends usually follow this word; lead with them
+    # the settings an author recommends usually follow this word; when the text
+    # is too long to show whole, lead with the sentence that holds it
     at = text.lower().find("recommend")
-    if at > 200:
-        text = text[max(0, at - 100):]
+    if len(text) > _LM_TIPS_CHARS and at > 200:
+        dot = text.rfind(". ", 0, at)
+        if dot >= 0 and at - dot <= 300:
+            start = dot + 2
+        else:
+            start = 0 if at <= 300 else text.find(" ", at - 300) + 1
+        text = ("..." if start else "") + text[start:]
     tips = item.get("usage_tips")
     with contextlib.suppress(ValueError, TypeError):
         tips = json.loads(tips)  # LoRA Manager stores a JSON string, "{}" when unset
@@ -1474,11 +1488,20 @@ def _unknown_api_inputs(api: dict[str, Any], object_info: dict[str, Any]) -> lis
 
 @mcp.tool(annotations=_READ_LOCAL)
 async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
-    """Compact view of a session workflow: nodes (id/class/title/widgets), links,
+    """Compact view of a session workflow: nodes (id/class/title/widgets/pos/size), links,
     groups - plus full inner node/wiring detail for any subgraph definitions
     (newer bundled templates package their graph as a subgraph)."""
     wf = _wf(workflow_id)
     summary = _summary(workflow_id, wf)
+    # where things sit, so a new node can be placed with set_pos without reading the file
+    for entry in summary["nodes"]:
+        n = wf.nodes[entry["id"]]
+        entry["pos"] = [round(v) for v in n.pos[:2]]
+        entry["size"] = [round(v) for v in n.size[:2]]
+        if n.flags.get("collapsed"):
+            entry["collapsed"] = True
+    if wf.groups:
+        summary["group_boxes"] = {f"#{g.id}": [round(v) for v in g.bounding[:4]] for g in wf.groups}
     # note text in full here (the per-edit summary clips it), within a total budget
     budget, notes = _NOTES_BUDGET, {}
     for n in sorted(wf.nodes.values(), key=lambda x: x.id):
@@ -1621,7 +1644,7 @@ def _dims_readable(node: Any, object_info: dict[str, Any], sockets: set[str]) ->
     """Whether width/height can be written by name: the values are named, their
     count matches the schema, or every value up to width/height fits its slot."""
     values = node.widgets_values
-    if not isinstance(values, list) or saved_widget_names(node.properties, values):
+    if not isinstance(values, list) or saved_widget_names(node.properties, values, node.type):
         return True
     if not positional_mapping_plausible(node.type, values, object_info, sockets):
         return False
@@ -2567,17 +2590,7 @@ def _sweep_spec(
     return variants, seeds, crops, reference, freeze
 
 
-def _api_executed(api: dict[str, Any], object_info: dict[str, Any]) -> set[str]:
-    """Ids ComfyUI executes: output nodes and their ancestors (it prunes the rest)."""
-    todo = [k for k, v in api.items() if (object_info.get(str(v.get("class_type"))) or {}).get("output_node")]
-    seen: set[str] = set()
-    while todo:
-        nid = todo.pop()
-        if nid in seen or nid not in api:
-            continue
-        seen.add(nid)
-        todo += [str(v[0]) for v in api[nid]["inputs"].values() if isinstance(v, list) and len(v) == 2]
-    return seen
+_api_executed = executed_ids
 
 
 async def _freeze_stage(
@@ -2630,7 +2643,15 @@ async def _freeze_stage(
                     item["inputs"][name] = ["freeze_load", 0]
         api["freeze_load"] = {"class_type": "LoadImage", "inputs": {"image": ref}}
     batch = f" (first of {len(images)} batch images)" if len(images) > 1 else ""
-    return f"#{freeze} {node.type} output held fixed from one run: {ref}{batch}; ops upstream of it have no effect"
+    seed_token = any(
+        isinstance(v, str) and "seed%" in v.lower()
+        for _, api, _ in prepared if api
+        for item in api.values() for v in item["inputs"].values()
+    )
+    return (
+        f"#{freeze} {node.type} output held fixed from one run: {ref}{batch}; ops upstream of it have no effect"
+        + ("; a %seed% filename token comes out empty - the frozen stage's sampler doesn't run" if seed_token else "")
+    )
 
 
 def _family_grain(wf: Workflow, object_info: dict[str, Any]) -> dict[str, Any] | None:
