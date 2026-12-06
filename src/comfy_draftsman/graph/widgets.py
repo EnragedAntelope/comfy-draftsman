@@ -415,6 +415,16 @@ def lm_loras_from_text(text: str, existing: Any) -> list[dict[str, Any]]:
     return merged
 
 
+def lm_inactive_tagged(text: str, loras: Any) -> list[str]:
+    """Names the text tags whose list entry is switched off. LoRA Manager loads
+    from the list only, so these silently don't load - the text still names them."""
+    tags = _lm_tags(text)
+    return [
+        e["name"] for e in (loras if isinstance(loras, list) else [])
+        if isinstance(e, dict) and e.get("name") in tags and e.get("active", True) is False
+    ]
+
+
 def lm_text_with_loras(text: str, loras: Any) -> str:
     """Append a <lora:...> tag for each list entry the text lacks, so the browser's
     load-time merge (text decides which LoRAs exist) doesn't drop it."""

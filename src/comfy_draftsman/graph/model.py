@@ -1036,6 +1036,22 @@ class Workflow:
             node.type, named, object_info, socket_names
         ) + tail
 
+    def lm_inactive(self, node_id: int) -> list[str]:
+        """LoRA Manager names the node's text tags but its loras list keeps
+        switched off - they won't load. Empty for any other node."""
+        node = self.nodes[node_id]
+        names = w.saved_widget_names(node.properties, node.widgets_values)
+        if not names or "loras" not in names:
+            return []
+        text = next(
+            (node.widgets_values[i + 1] for i, n in enumerate(names)
+             if n.startswith(w.LM_META_PREFIX) and i + 1 < len(names)),
+            None,
+        )
+        if not isinstance(text, str):
+            return []
+        return w.lm_inactive_tagged(text, node.widgets_values[names.index("loras")])
+
     def _primitive_widget_names(self, node: Node) -> tuple[str | None, set[str]]:
         """(mirrored widget name, accepted control-slot names) for a primitive."""
         bound = node.outputs[0].widget_name if node.outputs else None

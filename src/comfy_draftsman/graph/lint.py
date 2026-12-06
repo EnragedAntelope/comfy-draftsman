@@ -12,6 +12,7 @@ from typing import Any
 
 from . import widgets as w
 from .layout import is_text_display
+from .layout import visible_box as _visible_box
 from .model import MODE_BYPASS, MODE_MUTE, Node, Workflow
 
 NOTE_TYPES = {"Note", "MarkdownNote"}
@@ -392,6 +393,90 @@ def lint(
     findings.extend(_resolution_alignment_findings(wf, object_info, family, guidance))
     findings.extend(_native_resolution_findings(wf, object_info, family, guidance))
     findings.extend(_model_sampling_size_findings(wf, object_info))
+    findings.extend(_detailer_cycle_findings(wf, object_info))
+    findings.extend(_forecast_warmup_findings(wf, object_info))
+    findings.extend(_title_precision_findings(wf))
+    return findings
+
+
+def _named(node: Node, object_info: dict[str, Any]) -> dict[str, Any]:
+    """The node's widgets by name; {} when unreadable (unknown is not a finding)."""
+    if node.mode in (MODE_MUTE, MODE_BYPASS):
+        return {}
+    try:
+        return w.widgets_to_named(node.type, node.widgets_values, object_info)
+    except (ValueError, KeyError, TypeError):
+        return {}
+
+
+def _detailer_cycle_findings(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
+    """Impact detailers repeat the whole inpaint pass per cycle: cycle 2 doubles
+    the time and re-denoises an already detailed face, which smooths it."""
+    findings = []
+    for node in wf.nodes.values():
+        named = _named(node, object_info)
+        cycle = named.get("cycle")
+        if type(cycle) is int and cycle > 1 and "denoise" in named and "steps" in named:
+            findings.append(_finding(
+                "detailer-cycles",
+                f"{node.type} #{node.id} runs cycle={cycle}: each cycle repeats the whole "
+                f"{named['steps']}-step pass ({cycle}x the time) and re-denoises the result, "
+                "which tends to smooth it - use 1 and raise denoise for a stronger change",
+                node.id,
+            ))
+    return findings
+
+
+def _forecast_warmup_findings(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
+    """A Spectrum-style forecast patch forces its warmup and tail steps to real
+    model calls; a sampler with no more steps than that never forecasts, so the
+    patch only adds overhead (a turbo LoRA's 8 steps under a 6+3 default)."""
+    findings = []
+    for patch in wf.nodes.values():
+        named = _named(patch, object_info)
+        warm, tail = named.get("warmup_steps"), named.get("tail_actual_steps")
+        if type(warm) is not int or type(tail) is not int or named.get("enabled") is False:
+            continue
+        for sampler in wf.nodes.values():
+            steps = _named(sampler, object_info).get("steps")
+            if (
+                type(steps) is int
+                and steps <= warm + tail
+                and any(n.id == patch.id for n in _upstream_nodes(wf, sampler, "model", depth=8))
+            ):
+                findings.append(_finding(
+                    "forecast-never-runs",
+                    f"{patch.type} #{patch.id}: warmup {warm} + tail {tail} real steps cover all "
+                    f"{steps} steps of {sampler.type} #{sampler.id}, so it never forecasts and only "
+                    "adds overhead - bypass it, or lower warmup_steps/tail_actual_steps",
+                    patch.id,
+                ))
+    return findings
+
+
+# precision/quant tags a title or filename names; a title tag the loaded file
+# lacks (while the file names another) means the title went stale
+_PRECISION = re.compile(r"(?<![a-z0-9])(int8|int4|fp8|fp16|bf16|fp32|nf4|gguf|q[2-8](?:_k)?)(?![a-z0-9])", re.IGNORECASE)
+_MODEL_EXT = (".safetensors", ".gguf", ".ckpt", ".pt", ".pth", ".sft")
+
+
+def _title_precision_findings(wf: Workflow) -> list[dict[str, Any]]:
+    findings = []
+    for node in wf.nodes.values():
+        if not node.title or node.mode in (MODE_MUTE, MODE_BYPASS):
+            continue
+        said = {t.lower() for t in _PRECISION.findall(node.title)}
+        values = node.widgets_values.values() if isinstance(node.widgets_values, dict) else node.widgets_values or []
+        # all the node's files together: a dual loader titled "gguf" may hold one .gguf
+        files = [v for v in values if isinstance(v, str) and v.lower().endswith(_MODEL_EXT)]
+        has = {t.lower() for f in files for t in _PRECISION.findall(f)}
+        if said and has and not said & has:
+            findings.append(_finding(
+                "title-model-mismatch",
+                f"{node.type} #{node.id}: title says {'/'.join(sorted(said))} but it loads "
+                f"{', '.join(repr(f) for f in files)} - the title is stale or the wrong file is selected",
+                node.id,
+            ))
     return findings
 
 
@@ -507,18 +592,6 @@ def _output_behind_lazy_input(
     return findings
 
 
-def _visible_box(n: Node) -> tuple[float, float, float, float]:
-    """What the canvas draws: a collapsed node keeps its expanded ``size`` but
-    shows only its title pill, which sits ABOVE ``pos`` (LiteGraph draws the
-    title bar at pos.y - 30) and is about as wide as its title text."""
-    x, y = n.pos[0], n.pos[1]
-    if n.flags.get("collapsed"):
-        # ponytail: ~8px per title character, not a font measurement
-        width = min(n.size[0], 8.0 * len(n.title or n.type) + 40.0)
-        return (x, y - 30.0, x + width, y)
-    return (x, y, x + n.size[0], y + n.size[1])
-
-
 def _uncaptured_metadata(wf: Workflow) -> list[dict[str, Any]]:
     """SaveImageWithMetaDataUniversal reads the prompt from encoders it knows
     (CLIPTextEncode and kin); a model-specific conditioning node (H3-Image's
@@ -626,7 +699,8 @@ def _overlap_findings(wf: Workflow) -> list[dict[str, Any]]:
         "overlap",
         f"{len(ids)} node(s) overlap visually ({pairs} overlapping pair(s)): {shown}"
         + (f" (+{more} more)" if more > 0 else "")
-        + " - organize_workflow lays the whole graph out in one pass",
+        + " - organize_workflow(layout='nudge') moves only these; the default "
+        "lays the whole graph out again",
     )
     finding["node_ids"] = ids
     return [finding]

@@ -39,10 +39,24 @@ notes:
     for wide images or big skies, or the merged DeBand int8 models. A sweep's
     banding score reads these stripes (SFT at 768x1024 scored 12-16, DeBand 4-7).
   latent: EmptyFlux2LatentImage makes the latent (Flux2 latent format).
+  character_loras: >-
+    Most character LoRAs are trained on Base (their ss_base_model_version reads
+    moss_image_base; validate_workflow warns on a mismatch). On SFT they give
+    weak likeness and soft, waxy faces: run the character pass (or the
+    FaceDetailer passes) on the Base model at CFG 3, dpmpp_2m_sde + beta. Tested
+    2026-12: pass A denoise 0.75, 14 steps, crop 2.0, cycle 1; pass B denoise
+    0.30, 8 steps.
+  turbo: >-
+    Turbo/distill LoRAs run at CFG 1, and at CFG 1 a character LoRA washes out
+    to a generic, airbrushed face - keep turbo LoRAs out of character passes.
+    For the scene pass, the SFT 4-step distill LoRA at 1.0 on SFT DeBand+ int8,
+    8 steps, euler + normal, CFG 1, Spectrum off, tested 2026-12 at 4 MP: about
+    7 s against 50 s for 30-step dpmpp_2m_sde, with photographic texture.
 research: >-
   Floor last reviewed 2026-10. Sources: https://github.com/OpenMOSS/MOSS-Image ;
   ComfyUI comfy/supported_models.py MOSSImage (multiplier 1.0, shift 5.0);
   comfy_extras/nodes_model_advanced.py ModelSamplingSD3 (multiplier 1000);
   local sampler/CFG/resolution sweeps 2026-10-18; banding:
   https://huggingface.co/MATLOWAI/MOSS-Image-SFT-DeBand plus a local
-  SFT/Base/DeBand sweep at 768x1024 2026-10-23.
+  SFT/Base/DeBand sweep at 768x1024 2026-10-23; character LoRA and turbo
+  passes: local FaceDetailer and first-pass sweeps at 4 MP 2026-12-06.

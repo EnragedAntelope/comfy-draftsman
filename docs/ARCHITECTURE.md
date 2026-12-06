@@ -21,7 +21,8 @@ src/comfy_draftsman/
 │   ├── lint.py        # readability/wiring lint (advisory only)
 │   ├── spend.py       # which nodes bill the user (partner/API detection)
 │   ├── annotate.py    # organize_workflow: titles, groups, notes, knob highlights
-│   ├── layout.py      # staged auto-layout
+│   ├── layout.py      # staged auto-layout, overlap resolve and nudge
+│   ├── lorabase.py    # which model file each LoRA lands on; training-base variant check
 │   └── port.py        # cross-family model ports
 ├── comfy/
 │   ├── client.py      # httpx client for ComfyUI REST endpoints
@@ -962,7 +963,21 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   input. `Workflow.from_ui` re-points the slot and `import_workflow` reports each
   repair under `link_repairs`; an unclaimed out-of-range link is reported, not guessed.
 - **A collapsed node shows only its title pill**, above `pos` (pos.y - 30), so the
-  overlap lint (`lint._visible_box`) ignores its expanded `size`.
+  overlap lint, `resolve_overlaps` and `nudge_overlaps` (all through
+  `layout.visible_box`) ignore its expanded `size`.
+- **A LoRA trained on another variant of its model is the commonest "bad LoRA".**
+  A Base-trained character LoRA on MOSS SFT gave soft, cartoony faces. `validate_workflow`
+  reads each live LoRA's `ss_base_model_version` (`/view_metadata/loras`) and warns
+  `lora-base-mismatch` when it and the model file name different variant words of
+  the same family (`lorabase.variant_mismatch`); no metadata or no variant word on
+  either side stays silent. LoRA Manager names drop the extension (and a randomizer's
+  `last_used` pick keeps its folder), so the server resolves them against the
+  `loras` listing. LoRA Manager loads from its `loras` list only: an entry the text
+  names but `active: false` silently does not load, so `set_widget` says so.
+- **LoRA Manager's HTTP API has no per-name info route.** `list_models(metadata_for=)`
+  finds the file with `/api/lm/loras/list?search=` (exact `file_name` match), then
+  reads its Civitai record from `/api/lm/loras/metadata?file_path=`; `usage_tips` is
+  a JSON string (`"{}"` when unset). Any failure means the pack is absent: say nothing.
 - **`classify(default=...)`.** The public default stays "sampling"; organize passes
   `""` and lets `_restage_by_graph` place undecided nodes by their consumers
   (consumer-first, so config chains like Pool -> Randomizer -> Loader propagate).
