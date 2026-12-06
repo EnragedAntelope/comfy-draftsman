@@ -239,6 +239,53 @@ def apply_layout(
             y_cursor += note.size[1] + Y_GAP
 
 
+def visible_box(n: Node) -> tuple[float, float, float, float]:
+    """What the canvas draws: a collapsed node keeps its expanded ``size`` but
+    shows only its title pill, which sits ABOVE ``pos`` (LiteGraph draws the
+    title bar at pos.y - 30) and is about as wide as its title text."""
+    x, y = n.pos[0], n.pos[1]
+    if n.flags.get("collapsed"):
+        # ponytail: ~8px per title character, not a font measurement
+        width = min(n.size[0], 8.0 * len(n.title or n.type) + 40.0)
+        return (x, y - 30.0, x + width, y)
+    return (x, y, x + n.size[0], y + n.size[1])
+
+
+def nudge_overlaps(wf: Workflow, gap: float = 20.0, max_passes: int = 12) -> list[int]:
+    """Smallest fix for a hand-made layout: of each overlapping pair, move the
+    right/lower node right or down - whichever is the shorter move that lands
+    clear of every other node (else the shorter one). Returns the moved ids."""
+    moved: set[int] = set()
+
+    def hits(box: tuple[float, float, float, float], skip: int) -> list[tuple[float, float, float, float]]:
+        return [b for nid, b in ((n.id, visible_box(n)) for n in wf.nodes.values())
+                if nid != skip and box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3]]
+
+    for _ in range(max_passes):
+        changed = False
+        for node in sorted(wf.nodes.values(), key=lambda n: (n.pos[0], n.pos[1], n.id)):
+            box = visible_box(node)
+            # only boxes that start at or before this one push it (the other node moves otherwise)
+            blockers = [b for b in hits(box, node.id) if (b[0], b[1]) <= (box[0], box[1])]
+            if not blockers:
+                continue
+            dx = max(b[2] for b in blockers) + gap - box[0]
+            dy = max(b[3] for b in blockers) + gap - box[1]
+            options = sorted(((dx, 0.0), (0.0, dy)), key=lambda m: m[0] + m[1])
+            mx, my = next(
+                (m for m in options
+                 if not hits((box[0] + m[0], box[1] + m[1], box[2] + m[0], box[3] + m[1]), node.id)),
+                options[0],
+            )
+            node.pos[0] += mx
+            node.pos[1] += my
+            moved.add(node.id)
+            changed = True
+        if not changed:
+            break
+    return sorted(moved)
+
+
 def resolve_overlaps(wf: Workflow, gap: float = Y_GAP, max_passes: int = 12) -> int:
     """Deterministic overlap-resolution sweep: nodes only ever move DOWN, never
     sideways, so it terminates and never undoes apply_staged_layout's column
@@ -261,16 +308,15 @@ def resolve_overlaps(wf: Workflow, gap: float = Y_GAP, max_passes: int = 12) -> 
         moved_this_pass = 0
         placed: list[tuple[int, float, float, float, float]] = []
         for node in boxes:
-            x0, y0 = node.pos[0], node.pos[1]
-            x1, y1 = x0 + node.size[0], y0 + node.size[1]
+            x0, y0, x1, y1 = visible_box(node)
             collisions = [
                 box for box in placed
                 if x0 < box[3] and box[1] < x1 and y0 < box[4] and box[2] < y1
             ]
             if collisions:
-                new_y = max(box[4] for box in collisions) + gap
-                node.pos[1] = new_y
-                y0, y1 = new_y, new_y + node.size[1]
+                shift = max(box[4] for box in collisions) + gap - y0
+                node.pos[1] += shift
+                y0, y1 = y0 + shift, y1 + shift
                 moved_this_pass += 1
                 moved_total += 1
             placed.append((node.id, x0, y0, x1, y1))

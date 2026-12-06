@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.25.13 - MOSS character-LoRA session feedback
+
+### Added
+
+- `validate_workflow` warns `lora-base-mismatch` when a LoRA's training base
+  (`ss_base_model_version`) names another variant of the model it loads on, such as
+  a Base-trained character LoRA on MOSS SFT (the cause of soft, cartoony faces in
+  the session). It follows LoRA Manager loaders, stackers and randomizer picks to
+  the model file. No metadata, or no variant word on either side, says nothing.
+- `list_models(metadata_for=)` on a LoRA adds a `lora_manager` block when LoRA
+  Manager is installed: Civitai base model, trigger words, usage tips and the
+  author's description (as `author_text`, labelled third-party data), led by any "recommended" settings.
+- `organize_workflow(layout="nudge")` moves only overlapping nodes, each by the
+  shorter of a move right or down that lands clear, and leaves the rest of a
+  hand-made layout alone. The overlap lint points at it.
+- Lints: `detailer-cycles` (an Impact detailer with cycle > 1 repeats the whole
+  pass and smooths the result), `forecast-never-runs` (a Spectrum-style patch whose
+  warmup + tail steps cover all the sampler's steps), `title-model-mismatch` (a
+  title names a precision, int8 or bf16, that the loaded file does not).
+- Sweeps with `seeds` report `seeded`: each node.widget a seed reached in a node
+  that runs, or why none did (after a `freeze`, a filename's `%seed%` saves empty).
+- `moss_image` floor notes: character LoRAs are Base-trained (run character and
+  face passes on Base at CFG 3), and turbo LoRAs at CFG 1 wash a character out;
+  the SFT 4-step distill settings for the scene pass.
+
+### Fixed
+
+- `set_widget` on a LoRA Manager `text` notes LoRAs the text names whose `loras`
+  entry is `active: false`. LoRA Manager loads from that list only, so they
+  silently did not load.
+- The overlap resolver reads a collapsed node's title pill, as the overlap lint
+  does, instead of its expanded size.
+
 ## 0.25.12 - repo audit fixes
 
 ### Fixed
