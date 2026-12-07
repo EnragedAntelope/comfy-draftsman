@@ -439,6 +439,8 @@ _LM_LORA_RE = re.compile(r"<lora:([^:]+):([-\d.]+)(?::([-\d.]+))?>")
 LM_JS_INPUTS: dict[str, list[tuple[str, str]]] = {
     "Lora Loader (LoraManager)": [("clip", "CLIP"), ("lora_stack", "LORA_STACK")],
     "Lora Stacker (LoraManager)": [("lora_stack", "LORA_STACK")],
+    # trigger_word_toggle.js addInput("trigger_words", "string"); source-checked 2026-12-07
+    "TriggerWord Toggle (LoraManager)": [("trigger_words", "string")],
 }
 
 

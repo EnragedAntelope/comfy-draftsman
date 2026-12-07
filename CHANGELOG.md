@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.25.17 - trigger-word socket and data outputs
+
+### Fixed
+
+- `import_workflow` of an API prompt no longer reports the LoRA Manager
+  TriggerWord Toggle's `trigger_words` as an unknown input. The pack's JS draws
+  that socket and its Python side accepts it, so the link was always kept and
+  run. `add_node` now gives the toggle the socket, typed as the JS types it.
+- `data_outputs` from `run_workflow` and sweeps skips lists of image refs under
+  a pack's own key, such as the rgthree Image Comparer's `a_images` /
+  `b_images` temp previews. They are files, not generated text.
+
 ## 0.25.16 - reference-identity session feedback
 
 ### Fixed
