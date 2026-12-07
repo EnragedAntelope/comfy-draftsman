@@ -353,6 +353,13 @@ class ComfyClient:
                     outputs.append({**item, "node_id": node_id, "kind": key})
         return outputs
 
+    @staticmethod
+    def _is_file_refs(value: Any) -> bool:
+        """Image refs under a pack's own key (rgthree Image Comparer's
+        a_images/b_images temp previews): files, not generated data."""
+        return (isinstance(value, list) and bool(value)
+                and all(isinstance(v, dict) and "filename" in v and "type" in v for v in value))
+
     @classmethod
     def _collect_data_outputs(
         cls, history: dict[str, Any], node_id: str | None = None, budget: int | None = None
@@ -381,7 +388,7 @@ class ComfyClient:
             if not isinstance(node_output, dict) or (node_id is not None and str(out_id) != str(node_id)):
                 continue
             for key, value in node_output.items():
-                if key in cls.FILE_OUTPUT_KEYS or key in cls._DATA_KEYS_IGNORED:
+                if key in cls.FILE_OUTPUT_KEYS or key in cls._DATA_KEYS_IGNORED or cls._is_file_refs(value):
                     continue
                 # ShowText/PreviewAny {"text": [s]}: the list only wraps it. Other keys
                 # keep their lists - a one-item `filenames` is still a list of files
