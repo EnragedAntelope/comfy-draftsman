@@ -43,9 +43,14 @@ notes:
     Most character LoRAs are trained on Base (their ss_base_model_version reads
     moss_image_base; validate_workflow warns on a mismatch). On SFT they give
     weak likeness and soft, waxy faces: run the character pass (or the
-    FaceDetailer passes) on the Base model at CFG 3, dpmpp_2m_sde + beta. Tested
-    2026-12: pass A denoise 0.75, 14 steps, crop 2.0, cycle 1; pass B denoise
-    0.30, 8 steps.
+    FaceDetailer passes) on the Base model at CFG 3, euler + simple. Tested
+    2026-12: pass A denoise 0.75, 28 steps, crop 2.0, cycle 1, with a SAM mask
+    (sam_model_opt) so the pass repaints face skin only. The face prompt must name
+    what the mask covers besides skin (expression, tiara, glasses, hat): a
+    face-only prompt over a tiara at 0.75 painted a red smear and white crackle
+    on every seed, at LoRA 0.8 and CFG 2 too. An LLM reading the scene prompt can
+    supply that phrase; leave facial features out. dpmpp_2m_sde invents new
+    jewelry over headwear, where euler keeps it.
   turbo: >-
     Turbo/distill LoRAs run at CFG 1, and at CFG 1 a character LoRA washes out
     to a generic, airbrushed face - keep turbo LoRAs out of character passes.

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.25.15 - MOSS face pass floor correction
+
+### Fixed
+
+- The `moss_image` floor's `character_loras` note recommended FaceDetailer passes
+  at dpmpp_2m_sde + beta with a face-only prompt. On a frame with a tiara, that
+  painted a red smear and white crackle on the face on every seed. The note now
+  gives the settings that came out clean in local testing: euler + simple, 28
+  steps, a SAM mask (face skin only), and a face prompt that names the
+  expression and anything on the face, never facial features.
+
 ## 0.25.14 - MOSS v3 session feedback
 
 ### Added
