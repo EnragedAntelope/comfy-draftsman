@@ -26,12 +26,26 @@ def _tokens(text: str) -> set[str]:
     return set(re.findall(r"[a-z]+|[0-9]+", stem.lower()))
 
 
+# precision/quantization words in a filename: a bf16-trained LoRA on an int8 file
+# of the same variant is the same model
+_PRECISION = {"bf", "fp", "int", "nf", "convrot", "scaled", "e", "m", "fn", "q", "k", "gguf", "mixed", "fp16"}
+# metadata keys that can name the training checkpoint; kohya's version key often
+# names only the family ("moss_image"), its model-name key the exact file
+_BASE_KEYS = ("ss_base_model_version", "ss_sd_model_name", "base_model", "base")
+
+
+def training_base(meta: dict[str, Any]) -> str | None:
+    """The first metadata value naming a model variant, else the version key."""
+    values = [v for k in _BASE_KEYS if isinstance(v := meta.get(k), str) and v]
+    return next((v for v in values if _tokens(v) & _VARIANTS), values[0] if values else None)
+
+
 def variant_mismatch(base_version: str, model_file: str) -> bool:
     """True when the base names a variant the model file does not, both name a
     variant, and the base's family words all appear in the filename. A fine-tune
     whose name carries no variant word stays silent - unknown is not a finding."""
     base, model = _tokens(base_version), _tokens(model_file)
-    family = {t for t in base - _VARIANTS if not t.isdigit() and t != "v"}
+    family = {t for t in base - _VARIANTS - _PRECISION if not t.isdigit() and t != "v"}
     base_var, model_var = base & _VARIANTS, model & _VARIANTS
     return bool(family and family <= model and base_var and model_var and not base_var & model_var)
 
@@ -47,7 +61,7 @@ def lora_names(node: Node, object_info: dict[str, Any]) -> list[str]:
     if values and isinstance(values[0], dict) and isinstance(values[0].get("last_used"), list):
         # a LoRA Manager randomizer: what it picked last run (folder/name, no extension)
         return [e["name"] for e in values[0]["last_used"] if isinstance(e, dict) and isinstance(e.get("name"), str)]
-    names = w.saved_widget_names(node.properties, node.widgets_values)
+    names = w.saved_widget_names(node.properties, node.widgets_values, node.type)
     if names and "loras" in names:
         entries = node.widgets_values[names.index("loras")]
         return [

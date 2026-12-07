@@ -617,7 +617,7 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
 
         socket_names = {slot.name for slot in node.inputs}
         slots = w.widget_slot_names(node.type, object_info, node.widgets_values, socket_names)
-        saved_names = w.saved_widget_names(node.properties, node.widgets_values) or []
+        saved_names = w.saved_widget_names(node.properties, node.widgets_values, node.type) or []
         unmapped = False
         shifted = False  # the schema's widget count changed: positional values may have moved
         # the pack recorded every value's name: positions can't drift or misalign
@@ -950,4 +950,40 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                 node_ids=sorted(disabled),
             )
         )
+    return _unreached_headless(wf, findings, object_info)
+
+
+def executed_ids(api: dict[str, Any], object_info: dict[str, Any]) -> set[str]:
+    """Ids ComfyUI executes: output nodes and their ancestors (it prunes the rest)."""
+    todo = [k for k, v in api.items() if (object_info.get(str(v.get("class_type"))) or {}).get("output_node")]
+    seen: set[str] = set()
+    while todo:
+        nid = todo.pop()
+        if nid in seen or nid not in api:
+            continue
+        seen.add(nid)
+        todo += [str(v[0]) for v in api[nid]["inputs"].values() if isinstance(v, list) and len(v) == 2]
+    return seen
+
+
+def _unreached_headless(
+    wf: Workflow, findings: list[dict[str, Any]], object_info: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """A headless error on a node no output reaches (its only consumer is
+    bypassed or muted) can't break the run: ComfyUI prunes the node. Info, not a block."""
+    if not any(f.get("headless") and f["level"] == "error" for f in findings):
+        return findings
+    try:
+        executed = executed_ids(wf.to_api(object_info), object_info)
+    except Exception:  # an unbuildable graph reports its own errors
+        return findings
+    if not executed:
+        return findings
+    for f in findings:
+        if f.get("headless") and f["level"] == "error" and str(f.get("node_id")) not in executed:
+            f["level"] = "info"
+            f["message"] += (
+                " - but no output reaches this node (its consumers are bypassed or muted), "
+                "so ComfyUI never runs it"
+            )
     return findings

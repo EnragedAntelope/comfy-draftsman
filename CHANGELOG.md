@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.25.14 - MOSS v3 session feedback
+
+### Added
+
+- LoRA Manager Randomizer and Pool nodes run headless. Neither saves
+  `__lm_widget_ids`, so their saved values are mapped by a known layout
+  (Randomizer: `randomizer_config`, `loras`; Pool: `pool_config`) when the value
+  types match. `set_widget(..., "loras", [...])` picks a character for a test
+  render. With `roll_mode` "fixed" the randomizer runs its `loras` list, the same
+  as the browser.
+- `inspect_workflow` shows each node's `pos`, `size` and `collapsed` flag, plus
+  `group_boxes`, so a hand-made layout can be checked before you place nodes.
+- Show Text style nodes with a linked input are marked
+  `widgets_from: "last browser run, not this graph"`, because their saved text is
+  a stale preview.
+- A frozen sweep notes that a `%seed%` filename token comes out empty.
+- A `record_learning` shape error shows an example, such as
+  `{"notes": {"topic": "text"}}`.
+
+### Fixed
+
+- A headless-only error (a JS-widget input) on a node that no output reaches is
+  info, not a block. A Pool feeding a bypassed Randomizer no longer stops a run.
+- `lora-base-mismatch` reads the training base from `ss_sd_model_name`,
+  `base_model` and `base` when `ss_base_model_version` names no variant. Kohya
+  often writes only "moss_image" there. Precision words (bf16, int8, convrot) do
+  not count as variants. The finding names the training file, not its urn.
+- LoRA Manager `author_text` starts at a sentence boundary with a leading "...",
+  and short text is shown whole. Before, it could start mid-sentence.
+
 ## 0.25.13 - MOSS character-LoRA session feedback
 
 ### Added

@@ -334,11 +334,21 @@ UNSERIALIZED_WIDGET_TYPES = frozenset({"RESOLUTION_PREVIEW", "IMAGECOMPARE"})
 API_ONLY_WIDGET_VALUES: dict[str, list[str]] = {"IMAGECOMPARE": ["", ""]}
 
 
-def saved_widget_names(properties: Any, widgets_values: Any) -> list[str] | None:
+# LoRA Manager's Vue-widget nodes save no __lm_widget_ids: their values are the
+# widget-backed inputs in order, each of the type the Python side reads
+# (py/nodes/lora_randomizer.py, lora_pool.py; source-checked 2026-12-06).
+LM_SAVED_LAYOUTS: dict[str, list[tuple[str, type]]] = {
+    "Lora Randomizer (LoraManager)": [("randomizer_config", dict), ("loras", list)],
+    "Lora Pool (LoraManager)": [("pool_config", dict)],
+}
+
+
+def saved_widget_names(properties: Any, widgets_values: Any, class_type: str = "") -> list[str] | None:
     """The name of every saved value, in ``widgets_values`` order, when the
     node's pack JS recorded it - LoRA Manager writes ``__lm_widget_ids`` because
-    its hidden autocomplete-state widgets shift every positional read. An exact
-    map, so it beats the schema walk; None when absent or out of step."""
+    its hidden autocomplete-state widgets shift every positional read - or when
+    the class has a source-checked layout. An exact map, so it beats the schema
+    walk; None when absent or out of step."""
     names = properties.get(SAVED_WIDGET_NAMES_PROPERTY) if isinstance(properties, dict) else None
     if (
         isinstance(names, list)
@@ -347,6 +357,14 @@ def saved_widget_names(properties: Any, widgets_values: Any) -> list[str] | None
         and all(isinstance(n, str) for n in names)
     ):
         return names
+    layout = LM_SAVED_LAYOUTS.get(class_type)
+    if (
+        layout
+        and isinstance(widgets_values, list)
+        and len(widgets_values) == len(layout)
+        and all(isinstance(v, kind) for v, (_, kind) in zip(widgets_values, layout, strict=True))
+    ):
+        return [name for name, _ in layout]
     return None
 
 

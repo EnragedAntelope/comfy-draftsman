@@ -922,6 +922,13 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   would leave the latent at the old size. Every value is checked before anything
   changes, and a drifted node is written by name only when every value up to
   width/height fits its slot.
+- **LM Randomizer and Pool save no name list.** Their values are a config dict, plus
+  the `loras` list on the Randomizer. `widgets.LM_SAVED_LAYOUTS` names them, but only
+  when the count and every value's type match, so a pack update that changes the
+  layout falls back to the loud `js-widget-input` stop. With `roll_mode` "fixed" the
+  Python runs the saved `loras`, so a headless run equals the browser's run.
+  `validate` downgrades any headless-only error to info on a node that no output
+  reaches (`executed_ids`), because ComfyUI prunes that node before it would run.
 - **A saved widget-name list beats position.** LoRA Manager's JS writes
   `properties.__lm_widget_ids`, the exact name of each `widgets_values` entry (a
   hidden autocomplete-meta dict comes first). `widgets.saved_widget_names` trusts it

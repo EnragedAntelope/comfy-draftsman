@@ -130,7 +130,11 @@ def shape_errors(data: Any) -> list[tuple[str, str]]:
         if want is None:
             continue
         if not isinstance(value, want) or isinstance(value, bool):
-            errors.append((key, f"{key} must be a {_type_name(want)}"))
+            child = _CHILD_SHAPES.get(key)
+            example = None if child is None else '"text"' if child is str else "{...}"
+            name = {"sampling": "cfg", "techniques": "face_detailer"}.get(key, "topic")
+            hint = f' (e.g. {{"{key}": {{"{name}": {example}}}}})' if example else ""
+            errors.append((key, f"{key} must be a {_type_name(want)}{hint}"))
             continue
         child = _CHILD_SHAPES.get(key)
         if isinstance(value, dict) and child is not None:
