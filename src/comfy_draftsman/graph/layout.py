@@ -253,20 +253,22 @@ def visible_box(n: Node) -> tuple[float, float, float, float]:
 
 def nudge_overlaps(wf: Workflow, gap: float = 20.0, max_passes: int = 12) -> list[int]:
     """Smallest fix for a hand-made layout: of each overlapping pair, move the
-    right/lower node right or down - whichever is the shorter move that lands
-    clear of every other node (else the shorter one). Returns the moved ids."""
+    newer (higher id) node right or down - whichever is the shorter move that
+    lands clear of every other node (else the shorter one). Nodes just added
+    make way for the user's placed ones, so one new node can't push a whole
+    hand-arranged column along. Returns the moved ids."""
     moved: set[int] = set()
 
-    def hits(box: tuple[float, float, float, float], skip: int) -> list[tuple[float, float, float, float]]:
-        return [b for nid, b in ((n.id, visible_box(n)) for n in wf.nodes.values())
+    def hits(box: tuple[float, float, float, float], skip: int) -> list[tuple[int, tuple[float, float, float, float]]]:
+        return [(nid, b) for nid, b in ((n.id, visible_box(n)) for n in wf.nodes.values())
                 if nid != skip and box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3]]
 
     for _ in range(max_passes):
         changed = False
-        for node in sorted(wf.nodes.values(), key=lambda n: (n.pos[0], n.pos[1], n.id)):
+        for node in sorted(wf.nodes.values(), key=lambda n: n.id):
             box = visible_box(node)
-            # only boxes that start at or before this one push it (the other node moves otherwise)
-            blockers = [b for b in hits(box, node.id) if (b[0], b[1]) <= (box[0], box[1])]
+            # only older nodes push this one (an older node never moves for a newer one)
+            blockers = [b for nid, b in hits(box, node.id) if nid < node.id]
             if not blockers:
                 continue
             dx = max(b[2] for b in blockers) + gap - box[0]

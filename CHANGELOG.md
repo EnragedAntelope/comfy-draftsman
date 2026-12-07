@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.25.16 - reference-identity session feedback
+
+### Fixed
+
+- `import_workflow` of an API prompt keeps each node's `_meta` title and maps
+  LoRA Manager nodes to their saved layout (`{"__value__": [...]}` lists
+  unwrapped, `loras` filled from the `text` tags when empty). Before, titles
+  were lost and the LM loader was rejected.
+- `export_workflow_json(format="api")` returns `{"error", "hint"}` instead of
+  raising when a node can't be exported.
+- rgthree display-only nodes (Label, Bookmark, Fast Groups Bypasser/Muter) are
+  skipped by export and validate, as the frontend skips them; any other unknown
+  type still blocks.
+- A fresh LoRA Manager Randomizer or Pool from `add_node` gets the pack's own
+  default config, so it shows and runs like one added in the browser.
+- `organize_workflow(layout="nudge")` moves the newer (higher id) node of each
+  overlapping pair, so one added node no longer pushes a hand-arranged column.
+- Sweep `freeze` drops output nodes that only showed the frozen stage (an LLM
+  preview), which re-ran in every cell. Frozen loaders a cell still reads stay.
+- The `no-prompt-preview` lint says "writes a prompt", not "the positive
+  prompt".
+
+### Added
+
+- Sweep cells carry `data_outputs` (generated text, clipped), so a
+  prompt-writer sweep can be judged without `/history`.
+- The `minimax_h3_image` floor's `edit_identity` note gives the tested
+  reference-identity recipe: H3 edit for the scene, then a FIBO 2.0 Edit Turbo
+  FaceDetailer with the source photo as `image_1`.
+
+### Not changed
+
+- `lora-base-mismatch` still ignores filenames; a variant word in a filename
+  was not precise enough evidence.
+- Nudge does not yet report overlaps that existed before an edit separately.
+
 ## 0.25.15 - MOSS face pass floor correction
 
 ### Fixed

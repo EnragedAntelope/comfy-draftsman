@@ -132,7 +132,7 @@ def _hidden_troubleshooting(wf: Workflow, chain: list[Node]) -> list[dict[str, A
     return [
         _finding(
             "hidden-troubleshooting",
-            f"{node.type} #{node.id} writes the positive prompt but its '{out.name}' output "
+            f"{node.type} #{node.id} writes a prompt but its '{out.name}' output "
             "is not shown - wire it to a Show Text node so a failed or odd LLM answer explains itself",
             node.id,
         )

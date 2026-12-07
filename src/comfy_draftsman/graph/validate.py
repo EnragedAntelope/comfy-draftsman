@@ -21,6 +21,7 @@ from .model import (
     VIRTUAL_TYPES,
     Node,
     Workflow,
+    is_frontend_only,
     types_compatible,
 )
 
@@ -573,6 +574,8 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
         schema = object_info.get(node.type)
         if schema is None:
             subgraph = wf.subgraph_defs().get(node.type)
+            if subgraph is None and is_frontend_only(node, object_info):
+                continue  # display-only (rgthree Label): never reaches /prompt
             if subgraph is not None:
                 # reached only for muted/bypassed instances (never executed) or
                 # when flattening failed - active instances validate flattened
