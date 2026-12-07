@@ -27,6 +27,21 @@ from . import widgets as w
 
 VIRTUAL_TYPES = {"Note", "MarkdownNote", "PrimitiveNode", "Reroute"}
 
+# Display-only nodes a frontend pack draws; the backend never registers them.
+FRONTEND_ONLY_TYPES = {
+    "Label (rgthree)", "Bookmark (rgthree)",
+    "Fast Groups Bypasser (rgthree)", "Fast Groups Muter (rgthree)",
+}
+
+
+def is_frontend_only(node: Any, object_info: dict[str, Any]) -> bool:
+    """A known display-only pack node (rgthree Label): the frontend never sends
+    it to /prompt, so it can't break a run. Any other unknown type still is a
+    missing node, slotless or not."""
+    return (node.type in FRONTEND_ONLY_TYPES and node.type not in object_info
+            and not node.inputs and not node.outputs)
+
+
 PRIMITIVE_TYPE = "PrimitiveNode"
 REROUTE_TYPE = "Reroute"
 
@@ -486,7 +501,14 @@ class Workflow:
                     for k, v in entry.get("inputs", {}).items()
                     if not cls._is_api_connection(v, node_ids)
                 }
-                node.widgets_values = w.named_to_widgets(class_type, named, object_info)
+                if lm := w.lm_from_named(class_type, named, object_info):
+                    node.properties[w.SAVED_WIDGET_NAMES_PROPERTY], node.widgets_values = lm
+                else:
+                    node.widgets_values = w.named_to_widgets(class_type, named, object_info)
+            title = (entry.get("_meta") or {}).get("title")
+            display = (object_info.get(class_type) or {}).get("display_name")
+            if isinstance(title, str) and title and title not in (class_type, display):
+                node.title = title
         # second pass: connections
         for nid_str, entry in api.items():
             for input_name, value in entry.get("inputs", {}).items():
@@ -570,7 +592,7 @@ class Workflow:
                 )
             node.widgets_values = w.widget_defaults(class_type, object_info)
             node.properties = {"Node name for S&R": class_type}
-            if lm := w.lm_fresh_widgets(class_type, object_info):
+            if lm := w.lm_layout(class_type, object_info):
                 # LoRA Manager's saved shape: names make it settable and runnable
                 node.properties[w.SAVED_WIDGET_NAMES_PROPERTY], node.widgets_values = lm
         elif class_type in NOTE_TYPES:
@@ -1298,6 +1320,8 @@ class Workflow:
             if node.type in VIRTUAL_TYPES or node.mode in (MODE_MUTE, MODE_BYPASS):
                 continue
             if node.type not in object_info:
+                if is_frontend_only(node, object_info) and node.type not in self.subgraph_defs():
+                    continue
                 subgraph = self.subgraph_defs().get(node.type)
                 if subgraph is not None:
                     # active instances were flattened above; only reachable if

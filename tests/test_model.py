@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from comfy_draftsman.graph.model import Workflow
+from comfy_draftsman.graph.model import OutputSlot, Workflow
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -128,9 +128,21 @@ def test_to_api_bakes_primitive_text_into_clip_encode(template, object_info):
 
 def test_to_api_unknown_node_raises(object_info):
     wf = Workflow.new()
-    wf.add_node("TotallyMadeUpNode", raw_widgets=[])
+    node = wf.add_node("TotallyMadeUpNode", raw_widgets=[])
+    node.outputs.append(OutputSlot(name="IMAGE", type="IMAGE", slot_index=0))
     with pytest.raises(ValueError, match="TotallyMadeUpNode"):
         wf.to_api(object_info)
+
+
+def test_to_api_skips_slotless_frontend_only_node(object_info):
+    """rgthree's Label has no slots and no backend class: the frontend never
+    sends it, so export and validate must not stop on it."""
+    from comfy_draftsman.graph.validate import validate
+
+    wf = Workflow.new()
+    wf.add_node("Label (rgthree)", raw_widgets=["Section A"])
+    assert wf.to_api(object_info) == {}
+    assert not [f for f in validate(wf, object_info) if f["code"] == "missing-node-class"]
 
 
 # --- Programmatic building ---

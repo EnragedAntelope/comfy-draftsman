@@ -2593,6 +2593,36 @@ def _sweep_spec(
 _api_executed = executed_ids
 
 
+def _prune_frozen(api: dict[str, Any], frozen: set[str]) -> None:
+    """Drop frozen-stage nodes nothing outside the stage still reads: an output
+    node that only showed the stage (an LLM's PreviewAny, an output_node LLM)
+    would otherwise re-run in every cell."""
+
+    def links(nid: str) -> list[str]:
+        return [str(v[0]) for v in api[nid]["inputs"].values() if isinstance(v, list) and len(v) == 2]
+
+    # reads only the frozen stage (directly or through other such nodes)
+    stale = set(frozen)
+    grew = True
+    while grew:
+        grew = False
+        for nid in api:
+            if nid not in stale and (srcs := links(nid)) and all(s in stale for s in srcs):
+                stale.add(nid)
+                grew = True
+    # a frozen loader that a kept node still reads (a detailer's MODEL) stays
+    needed: set[str] = set()
+    todo = [nid for nid in api if nid not in stale]
+    while todo:
+        nid = todo.pop()
+        if nid in needed or nid not in api:
+            continue
+        needed.add(nid)
+        todo += links(nid)
+    for nid in stale - needed:
+        api.pop(nid, None)
+
+
 async def _freeze_stage(
     wf: Workflow,
     freeze: int,
@@ -2642,6 +2672,7 @@ async def _freeze_stage(
                 if isinstance(value, list) and len(value) == 2 and str(value[0]) == key and value[1] == slot:
                     item["inputs"][name] = ["freeze_load", 0]
         api["freeze_load"] = {"class_type": "LoadImage", "inputs": {"image": ref}}
+        _prune_frozen(api, keep)
     batch = f" (first of {len(images)} batch images)" if len(images) > 1 else ""
     seed_token = any(
         isinstance(v, str) and "seed%" in v.lower()
@@ -2871,6 +2902,12 @@ async def _run_sweep(
                 entry["sampling_s"] = res["sampling_s"]
             if res.get("node_s"):
                 entry["node_s"] = dict(list(res["node_s"].items())[:3])
+            if data := res.get("data_outputs"):
+                # generated text per cell (an LLM prompt, a Show Text); clipped, many cells share the budget
+                entry["data_outputs"] = {
+                    nid: (s if len(s := json.dumps(v, ensure_ascii=False)) <= 300 else s[:300] + "...")
+                    for nid, v in list(data.items())[:4]
+                }
             if res["status"] == "success":
                 history.append((run_api, set(res.get("cached_nodes") or []), bool(entry.get("shared_queue"))))
             if _sampling_cached(res, run_api, object_info):
@@ -3795,7 +3832,10 @@ async def export_workflow_json(
         if p.exists() and not overwrite:
             return {"error": f"{path!r} already exists - pass overwrite=True to replace it"}
     wf = _wf(workflow_id)
-    data = wf.to_api(await _object_info()) if format == "api" else wf.to_ui()
+    try:
+        data = wf.to_api(await _object_info()) if format == "api" else wf.to_ui()
+    except ValueError as e:
+        return {"error": str(e), "hint": "validate_workflow lists every blocker; format='ui' always exports"}
     if p is not None:
         try:
             p.parent.mkdir(parents=True, exist_ok=True)

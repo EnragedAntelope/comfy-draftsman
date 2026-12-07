@@ -28,6 +28,7 @@ value-aware: pass the node's ``widgets_values`` so the right option expands.
 
 from __future__ import annotations
 
+import copy
 import random
 import re
 from collections.abc import Callable, Iterator
@@ -341,6 +342,62 @@ LM_SAVED_LAYOUTS: dict[str, list[tuple[str, type]]] = {
     "Lora Randomizer (LoraManager)": [("randomizer_config", dict), ("loras", list)],
     "Lora Pool (LoraManager)": [("pool_config", dict)],
 }
+
+
+# What the pack's Vue widgets hold for a new node (lora_randomizer.py's
+# randomizer_config.get defaults, lora_pool.py _default_config; source-checked
+# 2026-12-07), so a fresh node saves and runs like one added in the browser.
+LM_FRESH_VALUES: dict[str, list[Any]] = {
+    "Lora Randomizer (LoraManager)": [
+        {
+            "roll_mode": "always", "execution_seed": None, "next_seed": None,
+            "count_mode": "range", "count_fixed": 5, "count_min": 3, "count_max": 7,
+            "model_strength_min": 0.0, "model_strength_max": 1.0, "use_same_clip_strength": True,
+            "clip_strength_min": 0.0, "clip_strength_max": 1.0,
+            "recommended_strength_scale_min": 0.5, "recommended_strength_scale_max": 1.0,
+        },
+        [],
+    ],
+    "Lora Pool (LoraManager)": [
+        {
+            "version": 1,
+            "filters": {
+                "baseModels": [], "tags": {"include": [], "exclude": []},
+                "folders": {"include": [], "exclude": []}, "favoritesOnly": False,
+                "license": {"noCreditRequired": False, "allowSelling": False},
+                "namePatterns": {"include": [], "exclude": [], "useRegex": False},
+            },
+            "preview": {"matchCount": 0, "lastUpdated": 0},
+        }
+    ],
+}
+
+
+def lm_layout(class_type: str, object_info: dict[str, Any]) -> tuple[list[str], list[Any]] | None:
+    """(saved names, fresh values) for any LoRA Manager node draftsman can lay out."""
+    if lm := lm_fresh_widgets(class_type, object_info):
+        return lm
+    if class_type in LM_FRESH_VALUES:
+        return [n for n, _ in LM_SAVED_LAYOUTS[class_type]], copy.deepcopy(LM_FRESH_VALUES[class_type])
+    return None
+
+
+def lm_from_named(class_type: str, named: dict[str, Any], object_info: dict[str, Any]) -> tuple[list[str], list[Any]] | None:
+    """A LoRA Manager node's saved layout filled from API inputs (an API prompt
+    wraps list values as {"__value__": [...]}); None for other classes."""
+    layout = lm_layout(class_type, object_info)
+    if layout is None:
+        return None
+    names, values = layout
+    for i, name in enumerate(names):
+        if name in named:
+            v = named[name]
+            values[i] = v["__value__"] if isinstance(v, dict) and set(v) == {"__value__"} else v
+    if "text" in names and "loras" in names and isinstance(values[names.index("text")], str):
+        t, lo = names.index("text"), names.index("loras")
+        if not values[lo]:
+            values[lo] = lm_loras_from_text(values[t], [])
+    return names, values
 
 
 def saved_widget_names(properties: Any, widgets_values: Any, class_type: str = "") -> list[str] | None:
