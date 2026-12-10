@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.25.19 - 0.25.18 follow-ups
+
+### Fixed
+
+- A missing model file's suggested "closest installed option" must share the
+  file name's first word: a missing `ideogram_4.6_int8_convrot` UNet was
+  offered `krea2_raw_int8_convrot`, and `flux1-dev` was offered a FIBO model.
+  With no such match the message points at `list_models`.
+- A PrimitiveNode value and a `force: true` write take the combo's listed path
+  separator (`ideogram/x.safetensors` becomes `ideogram\x.safetensors` on
+  Windows), as plain `set_widget` has since 0.25.18.
+- The write-time hint for a missing LoRA no longer calls every LoRA optional:
+  a clip-only LoRA a downstream node needs should be downloaded, not bypassed.
+
+### Not changed
+
+- `connect` still clears only short stale text (40 chars, no path or newline);
+  the cleared value is named in the edit result.
+
 ## 0.25.18 - Ideogram 4.6 and sweep feedback
 
 ### Added
