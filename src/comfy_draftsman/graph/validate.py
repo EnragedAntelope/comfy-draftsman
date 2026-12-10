@@ -59,12 +59,25 @@ _looks_like_file_combo = w.looks_like_file_combo
 _is_custom_node = w.is_custom_node
 
 
+def _upload_combo(spec: Any) -> bool:
+    """An image_upload-style combo (LoadImage, LoadImageExtended): it lists the
+    input folder, so a missing file is genuinely missing."""
+    opts = spec[1] if isinstance(spec, list | tuple) and len(spec) > 1 else None
+    return isinstance(opts, dict) and any(k.endswith("_upload") and opts[k] for k in opts)
+
+
 def _authoritative_combo(
-    class_type: str, choices: list[Any], object_info: dict[str, Any]
+    class_type: str, choices: list[Any], object_info: dict[str, Any], spec: Any = None
 ) -> bool:
     """Whether a combo-membership failure should block (error) rather than warn:
-    on-disk file listings always, and any combo on a core node."""
-    return _looks_like_file_combo(choices) or not _is_custom_node(class_type, object_info)
+    on-disk file listings always (model files, upload combos), and any combo on
+    a core node. A pack's image combo WITHOUT an upload flag (Impact's
+    ImageReceiver, filled at run time) stays advisory."""
+    return (
+        _looks_like_file_combo(choices)
+        or _upload_combo(spec)
+        or not _is_custom_node(class_type, object_info)
+    )
 
 
 def _step_aligned(value: float, min_val: float, step: float) -> bool:
@@ -140,6 +153,32 @@ def _coerces(kind: Any, value: Any) -> bool:
     return True
 
 
+def listed_spelling(
+    class_type: str,
+    input_name: str,
+    value: Any,
+    object_info: dict[str, Any],
+    widgets_values: Any = None,
+    socket_names: set[str] | None = None,
+) -> Any:
+    """A file path written with the other separator ('ideogram/x.safetensors'
+    where Windows lists 'ideogram\\x.safetensors') as the combo lists it; any
+    other value comes back unchanged. ComfyUI matches combo values exactly."""
+    if not isinstance(value, str) or ("/" not in value and "\\" not in value) or class_type not in object_info:
+        return value
+    try:
+        spec = w.widget_specs(class_type, object_info, widgets_values, socket_names).get(input_name)
+    except (ValueError, KeyError):
+        return value
+    choices = _combo_choices(spec) if spec is not None else None
+    if not choices or value in choices:
+        return value
+    for alt in (value.replace("/", "\\"), value.replace("\\", "/")):
+        if alt in choices:
+            return alt
+    return value
+
+
 def check_widget_value(
     class_type: str,
     input_name: str,
@@ -176,7 +215,7 @@ def check_widget_value(
         # populates its own list client-side: wildcard/LoRA/style picker) is most
         # likely legitimate - don't reject the write. validate() still surfaces it
         # as a non-blocking warning; core enums and file lists stay strict.
-        if not _authoritative_combo(class_type, choices, object_info):
+        if not _authoritative_combo(class_type, choices, object_info, spec):
             return None
         close = difflib.get_close_matches(
             str(value), [str(c) for c in choices], n=3, cutoff=0.4
@@ -662,8 +701,10 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                     )
                 )
                 unmapped = True
-            elif display_overflow:
-                pass  # expected for display nodes - stay silent (pure noise otherwise)
+            elif display_overflow or (surplus and node.type in w.LM_JS_INPUTS):
+                # expected for display nodes, and LoRA Manager nodes save their own
+                # frontend state past the schema - stay silent (pure noise otherwise)
+                pass
             elif surplus:
                 findings.append(
                     _finding(
@@ -755,7 +796,7 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                     mismatches.append(
                         _finding(
                             # ComfyUI rejects a value outside a list it owns
-                            "error" if _authoritative_combo(node.type, choices, object_info) else "warning",
+                            "error" if _authoritative_combo(node.type, choices, object_info, spec) else "warning",
                             "widget-type-mismatch",
                             f"{node.type} #{node.id}: combo '{name}' holds "
                             f"{type(value).__name__} {value!r}, not one of its options"
@@ -764,21 +805,27 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                             input=name,
                         )
                     )
-                elif _authoritative_combo(node.type, choices, object_info) and "lora" in name.lower():
+                elif _authoritative_combo(node.type, choices, object_info, spec) and "lora" in name.lower():
                     # a name-alike LoRA can swap style or content entirely (a style
                     # LoRA once got an NSFW one as its "closest"): never suggest one
+                    clip_only = named.get("strength_model") == 0 and named.get("strength_clip") not in (None, 0)
                     findings.append(
                         _finding(
                             "error",
                             "invalid-combo-value",
-                            f"{node.type} #{node.id}: LoRA {value!r} is not installed - a LoRA "
-                            "is optional, so bypass this loader (set_mode 4; model/clip pass "
-                            "through) or pick a replacement yourself from list_models('loras')",
+                            f"{node.type} #{node.id}: LoRA {value!r} is not installed - "
+                            + ("it is clip-only (strength_model 0), so it changes how a downstream "
+                               "node reads text (a magic-prompt or prompt-rewrite node) and that node "
+                               "needs it: download it (the template's model note links it), or turn "
+                               "off the feature that uses it - bypassing the loader alone breaks it"
+                               if clip_only else
+                               "a LoRA is optional, so bypass this loader (set_mode 4; model/clip pass "
+                               "through) or pick a replacement yourself from list_models('loras')"),
                             node.id,
                             input=name,
                         )
                     )
-                elif _authoritative_combo(node.type, choices, object_info):
+                elif _authoritative_combo(node.type, choices, object_info, spec):
                     # on-disk listing or a core node's baked enum: genuinely wrong
                     findings.append(
                         _finding(
@@ -786,7 +833,9 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                             "invalid-combo-value",
                             f"{node.type} #{node.id}: '{name}' = {value!r} is not available "
                             + (f"- closest installed option: {close[0]!r}" if close else
-                               "- list options with get_node_info / list_models"),
+                               "- list options with get_node_info / list_models")
+                            + ("; upload_image puts a missing image in the input folder"
+                               if re.search(r"\.(png|jpe?g|webp)$", str(value), re.IGNORECASE) else ""),
                             node.id,
                             input=name,
                             suggestion=close[0] if close else None,

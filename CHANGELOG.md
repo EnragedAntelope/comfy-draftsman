@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.25.18 - Ideogram 4.6 and sweep feedback
+
+### Added
+
+- `ideogram46` family floor: one UNet with BasicGuider, 12 steps, euler, no
+  CFG, the clip-only magic-prompt LoRA, and the one-time first-run compile.
+  `ideogram_4.6` files no longer detect as Ideogram 4 (cfg 7, 20 steps, two
+  UNets).
+- `diffusers-format-model` lint: a loader that selects a diffusers shard
+  (`diffusion_pytorch_model-00001-of-00003.safetensors`) is told it needs a
+  single-file ComfyUI checkpoint.
+- `run_workflow` and sweeps add `first_run_note` when one node took over 2
+  minutes (usually a one-time model load or kernel compile).
+
+### Fixed
+
+- Sweep seeds drive a seed linked from a value node (PrimitiveInt, a seed
+  picker): its one int input is set. A node that computes the seed from a
+  link (Int Add) is left alone. `seeded` names it; when no seed runs the
+  message now warns that same-variant cells render identically.
+- Sweep files carry their cell label: every `filename_prefix` ends with
+  `_<label>-s<seed>`; a linked prefix gets a core StringConcatenate spliced in.
+- Sweep `data_outputs` clips text at 1200 chars (as a plain run does) instead
+  of 300, dropping back to 300 once the sweep has shown 12000 chars; a repeat of an earlier cell's text says `same as <cell>`, and
+  `text_hint` names `get_run_status(full_output=)` for the whole text.
+- `always_rerun` lists only nodes ComfyUI reported running, so a dead-end or
+  unselected node is no longer reported on every sweep.
+- A missing clip-only LoRA (strength_model 0, like Ideogram 4.6's magic-prompt
+  LoRA) is no longer called optional to bypass; the knob table no longer calls
+  its strengths a stylistic pull.
+- `record_learning` accepts a list for `sampling.sampler` / `scheduler` (best
+  first).
+- Every tool rejects an argument it does not take (`list_templates(query=)`
+  was silently ignored and listed everything).
+- `set_widget` and `add_node` accept a model path with the other separator
+  (`ideogram/x.safetensors` where Windows lists `ideogram\x.safetensors`).
+- `connect` onto a text widget clears a short leftover value under the link
+  (a copied node's `simple`) and names it. Schema defaults, text over 40
+  chars, and anything with a newline, `/` or `%` are kept for a later
+  disconnect.
+- A missing image on a pack loader with an upload combo (LoadImageExtended)
+  is an error, as on LoadImage, and points to `upload_image`. A pack image
+  combo without an upload flag (Impact's ImageReceiver) stays advisory.
+- LoRA Manager TriggerWord Toggle no longer reports `widget-count-drift` for
+  its own saved state past the schema; a shortfall is still reported.
+- `get_node_info` tooltips are clipped at 600 chars instead of 160, so a
+  tooltip that explains each option (Krea2EditModelPatch, ColorTransfer) is
+  readable.
+- `ideogram4` floor names both encoder builds (`fp8_scaled` and
+  `int8_convrot`).
+
+### Not changed
+
+- The `%model%` filename-preview lint report did not reproduce: lint is clean
+  on the saved Ideogram 4.6 workflow with a filename preview inserted. The
+  metadata saver recording a clip-only LoRA as a model LoRA is the save node's
+  behavior.
+- `record_learning` still replaces a note it overwrites (the old one is kept
+  under `superseded:`), as its hint says.
+
 ## 0.25.17 - trigger-word socket and data outputs
 
 ### Fixed

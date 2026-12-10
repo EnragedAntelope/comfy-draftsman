@@ -76,6 +76,13 @@ _KNOB_EFFECTS: dict[str, str] = {
     "far outside the model's trained range looks soft or breaks up.",
 }
 _KNOB_EFFECTS["noise_seed"] = _KNOB_EFFECTS["seed"]
+# strength_model 0: a clip-only LoRA (Ideogram 4.6's magic-prompt LoRA) - no style pull at all
+_CLIP_ONLY_EFFECTS = {
+    "strength_model": "0 = clip-only LoRA: it leaves the image model alone and only changes "
+    "how its text encoder reads (a prompt-rewrite LoRA) - keep it at 0.",
+    "strength_clip": "The LoRA's whole effect here (clip-only) - what the node fed by its "
+    "clip needs; keep the LoRA page's value.",
+}
 _PRIMITIVE_EFFECT = "A hand-set value wired into the graph - the node title says what it sets."
 
 # Widgets whose numeric range is legally huge but never meaningfully a "pick
@@ -228,6 +235,8 @@ def knob_rows(
                 continue
             range_str = _range_or_choices(node.type, name, object_info)
             effect = (sampling_guidance.get(name) or {}).get("note") or _KNOB_EFFECTS[name]
+            if name in ("strength_model", "strength_clip") and named.get("strength_model") == 0:
+                effect = _CLIP_ONLY_EFFECTS[name]
             cells.append((name, f"{_clip(value)} | {range_str} | {effect}"))
         if cells:
             per_node.append((node, cells))

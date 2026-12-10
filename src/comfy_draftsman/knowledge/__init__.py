@@ -141,8 +141,14 @@ def shape_errors(data: Any) -> list[tuple[str, str]]:
             for name, item in value.items():
                 if key == "sampling" and name in _SAMPLING_LISTS:
                     ok, shown = isinstance(item, list) and all(isinstance(i, str) for i in item), "list of strings"
-                elif key == "sampling" and name in _SAMPLING_STRINGS:
+                elif key == "sampling" and name == "notes":
                     ok, shown = isinstance(item, str), "string"
+                elif key == "sampling" and name in _SAMPLING_STRINGS:
+                    # a list = several good choices, best first (a single value is not a lock either)
+                    ok = isinstance(item, str) or (
+                        isinstance(item, list) and bool(item) and all(isinstance(i, str) for i in item)
+                    )
+                    shown = "string or list of strings"
                 else:
                     ok, shown = isinstance(item, child), _type_name(child)
                 if not ok:
@@ -239,8 +245,9 @@ def _fold_singular_choices(sampling: Any) -> None:
     for one, many in (("sampler", "samplers"), ("scheduler", "schedulers")):
         if one in sampling:
             value = sampling.pop(one)
-            rest = [v for v in sampling.get(many) or [] if v != value]
-            sampling[many] = [value, *rest]
+            first = value if isinstance(value, list) else [value]
+            rest = [v for v in sampling.get(many) or [] if v not in first]
+            sampling[many] = [*first, *rest]
 
 
 def replaced_leaves(

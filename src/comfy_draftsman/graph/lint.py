@@ -388,6 +388,7 @@ def lint(
     findings.extend(group_findings(wf))
     findings.extend(_uncaptured_metadata(wf))
     findings.extend(_text_only_encoder_findings(wf))
+    findings.extend(_diffusers_format_findings(wf))
     family, guidance = _family_guidance(wf, object_info, learned_dir)
     findings.extend(_avoid_node_findings(wf, family, guidance))
     findings.extend(_resolution_alignment_findings(wf, object_info, family, guidance))
@@ -639,6 +640,35 @@ def _text_only_encoder_findings(wf: Workflow) -> list[dict[str, Any]]:
                         "head and fails at run time otherwise. Load the full model file for this node",
                         node.id,
                     ))
+    return findings
+
+
+# diffusers shard names: "diffusion_pytorch_model-00001-of-00003.safetensors", "model-00002-of-00004"
+_DIFFUSERS_SHARD = re.compile(
+    r"(diffusion_pytorch_model[^/\\\s]*|-\d{5}-of-\d{5})\.(safetensors|bin)$", re.IGNORECASE
+)
+
+
+def _diffusers_format_findings(wf: Workflow) -> list[dict[str, Any]]:
+    """A diffusers-format file (one shard of a transformer/ folder) selected in a
+    loader: ComfyUI loaders take single-file weights with ComfyUI key names, so a
+    shard fails to load or loads only part of the model.
+    shortcut: filename heuristic - a renamed diffusers file is not caught."""
+    findings: list[dict[str, Any]] = []
+    for node in wf.nodes.values():
+        if node.mode in (MODE_MUTE, MODE_BYPASS) or node.type in NOTE_TYPES:
+            continue  # a note's download link names a shard but loads nothing
+        values = node.widgets_values.values() if isinstance(node.widgets_values, dict) else node.widgets_values or []
+        for value in values:
+            if isinstance(value, str) and "\n" not in value and _DIFFUSERS_SHARD.search(value.strip()):
+                findings.append(_finding(
+                    "diffusers-format-model",
+                    f"{node.type} #{node.id} loads {value!r}, a diffusers-format shard - ComfyUI "
+                    "loaders need a single-file ComfyUI checkpoint. Get the model's Comfy release "
+                    "(often a '-Comfy' or 'Comfy-Org' repo) or convert and merge the shards first "
+                    "(fused qkv, ComfyUI key names)",
+                    node.id,
+                ))
     return findings
 
 
