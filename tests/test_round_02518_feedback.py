@@ -264,3 +264,44 @@ def test_lm_shortfall_still_reports_drift():
     node = wf.add_node("TriggerWord Toggle (LoraManager)", object_info=OI)
     node.widgets_values = [True]
     assert [f for f in validate(wf, OI) if f["code"] == "widget-count-drift"]
+
+
+# --- 0.25.18 follow-ups -------------------------------------------------------------
+
+
+def test_forced_and_primitive_writes_match_the_listed_separator():
+    from comfy_draftsman.graph.model import PRIMITIVE_TYPE
+
+    wf = Workflow.new()
+    unet = wf.add_node("UNETLoader", object_info=OI)
+    prim = wf.add_node(PRIMITIVE_TYPE)
+    other = wf.add_node("UNETLoader", object_info=OI)
+    wf.connect(prim.id, 0, unet.id, "unet_name", OI)
+    path = "ideogram/ideogram_4.6_dev_bf16.safetensors"
+    server._apply_ops(wf, [
+        {"op": "set_widget", "node_id": prim.id, "input": "value", "value": path},
+        {"op": "set_widget", "node_id": other.id, "input": "unet_name", "value": path, "force": True},
+    ], OI, [], set())
+    assert prim.widgets_values[0] == other.widgets_values[0] == path.replace("/", "\\")
+
+
+def test_closest_model_suggestion_shares_the_model_name():
+    oi = {**OI, "UNETLoader": {**OI["UNETLoader"], "input": {"required": {
+        "unet_name": [["krea2_dev_fp8.safetensors", "ideogram4_fp8_scaled.safetensors"]],
+        "weight_dtype": [["default"]],
+    }}}}
+    wf = Workflow.new()
+    node = wf.add_node("UNETLoader", object_info=oi)
+    node.widgets_values = ["krea_dev_fp8.safetensors", "default"]
+    hit = next(f for f in validate(wf, oi) if f["code"] == "invalid-combo-value")
+    assert hit.get("suggestion") is None and "krea2" not in hit["message"]
+    node.widgets_values = ["ideogram4_fp8.safetensors", "default"]
+    hit = next(f for f in validate(wf, oi) if f["code"] == "invalid-combo-value")
+    assert hit["suggestion"] == "ideogram4_fp8_scaled.safetensors"
+
+
+def test_write_time_lora_hint_allows_for_clip_only():
+    from comfy_draftsman.graph.validate import check_widget_value
+
+    problem = check_widget_value("LoraLoader", "lora_name", "magic_prompt_lora.safetensors", OI) or ""
+    assert "clip-only" in problem and "optional" not in problem

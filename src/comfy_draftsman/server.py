@@ -2051,8 +2051,22 @@ def _apply_ops(
                     f"{_clip(op['value'])!r} (raw, unchecked)"
                 )
                 continue
+            # match the combo's path separator even on a forced write: ComfyUI
+            # compares combo values exactly, and a primitive mirrors its target's combo
+            is_primitive = node.type == PRIMITIVE_TYPE and op["input"] != "control_after_generate"
+            if is_primitive:
+                for _spec, target, name in wf.primitive_targets(node.id, object_info):
+                    op = {**op, "value": listed_spelling(
+                        target.type, name, op["value"], object_info,
+                        target.widgets_values, {s.name for s in target.inputs},
+                    )}
+            elif node.type not in VIRTUAL_TYPES:
+                op = {**op, "value": listed_spelling(
+                    node.type, op["input"], op["value"], object_info,
+                    node.widgets_values, {slot.name for slot in node.inputs},
+                )}
             if not op.get("force"):
-                if node.type == PRIMITIVE_TYPE and op["input"] != "control_after_generate":
+                if is_primitive:
                     # a primitive's value must satisfy the widget it mirrors -
                     # nothing else validates it, since its consumer's slot is
                     # connected and so skips its own widget check
@@ -2063,9 +2077,6 @@ def _apply_ops(
                     problem = None  # notes/reroutes/primitive control slots
                 else:
                     sockets = {slot.name for slot in node.inputs}
-                    op = {**op, "value": listed_spelling(
-                        node.type, op["input"], op["value"], object_info, node.widgets_values, sockets
-                    )}
                     problem = check_widget_value(
                         node.type, op["input"], op["value"], object_info,
                         node.widgets_values, sockets,

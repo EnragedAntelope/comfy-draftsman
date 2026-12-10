@@ -153,6 +153,18 @@ def _coerces(kind: Any, value: Any) -> bool:
     return True
 
 
+def _name_alikes(value: Any, choices: list[Any], n: int) -> list[str]:
+    """difflib matches; for a file list only ones sharing the file name's first
+    word, since a merely similar name is another model (a missing Ideogram UNet
+    once got a krea2 one as its closest)."""
+    close = difflib.get_close_matches(str(value), [str(c) for c in choices], n=max(n, 5), cutoff=0.4)
+    if _looks_like_file_combo(choices):
+        def lead(s: str) -> str:
+            return re.split(r"[_\-. ]", re.split(r"[\\/]", s)[-1].lower(), maxsplit=1)[0]
+        close = [c for c in close if lead(c) == lead(str(value))]
+    return close[:n]
+
+
 def listed_spelling(
     class_type: str,
     input_name: str,
@@ -217,9 +229,7 @@ def check_widget_value(
         # as a non-blocking warning; core enums and file lists stay strict.
         if not _authoritative_combo(class_type, choices, object_info, spec):
             return None
-        close = difflib.get_close_matches(
-            str(value), [str(c) for c in choices], n=3, cutoff=0.4
-        )
+        close = _name_alikes(value, choices, 3)
         listing = (
             f"close matches: {close}" if close else f"e.g. {[str(c) for c in choices[:8]]}"
         )
@@ -233,7 +243,8 @@ def check_widget_value(
             f"'{input_name}' = {value!r} is not an available option on this "
             f"instance - {listing}{browse}. Only listed values run; "
             '"force": true overrides if you know better'
-            + ("; a LoRA is optional - bypass the loader (set_mode 4) rather than swap in a name-alike"
+            + ("; don't swap in a name-alike LoRA - bypass the loader (set_mode 4) instead, unless it "
+               "is clip-only (strength_model 0) and a downstream node needs it: then download it"
                if "lora" in input_name.lower() else "")
             + (
                 "; file lists are cached - validate_workflow refreshes them if the file was just added"
@@ -789,7 +800,7 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                 and value not in choices
                 and not _annotated_upload(spec, value)
             ):
-                close = difflib.get_close_matches(str(value), [str(c) for c in choices], n=1, cutoff=0.4)
+                close = _name_alikes(value, choices, 1)
                 if not any(type(c) is type(value) for c in choices):
                     # a number/boolean in a list of names is never a client-filled
                     # option: it is a value that belongs to another widget
