@@ -2,11 +2,12 @@ family: ideogram4
 display_name: Ideogram 4
 # Ideogram 4 open weights: a conditional and an unconditional UNet sampled
 # together through DualModelGuider, with a Qwen3-VL 8B text encoder.
+# Ideogram 4.6 is its own family (ideogram46.yaml): one UNet, no CFG.
 detect:
   checkpoint_patterns: ["ideogram4", "ideogram_4", "ideogram-4"]
 loader: unet_clip_vae
 components:
-  text_encoders: ["qwen3vl_8b_fp8_scaled (CLIPLoader, type=ideogram4)"]
+  text_encoders: ["qwen3vl_8b_{fp8_scaled|int8_convrot} (CLIPLoader, type=ideogram4) - the int8 template uses int8_convrot"]
   vae: "flux2-vae.safetensors"
   second_unet: "ideogram4_unconditional_{fp8_scaled|int8_convrot} - the guider's unconditional model"
 latent_node: EmptyFlux2LatentImage
@@ -19,7 +20,7 @@ notes:
   loaders: >-
     TWO UNETLoaders: ideogram4_{fp8_scaled|int8_convrot} (conditional) and
     ideogram4_unconditional_* (unconditional), both into DualModelGuider
-    (cfg 7). CLIPLoader qwen3vl_8b type=ideogram4; the negative is
+    (cfg 7). CLIPLoader qwen3vl_8b_{fp8_scaled|int8_convrot} type=ideogram4; the negative is
     ConditioningZeroOut. VAELoader flux2-vae.
   sampling: >-
     SamplerCustomAdvanced with KSamplerSelect euler and Ideogram4Scheduler

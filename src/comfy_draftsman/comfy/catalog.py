@@ -14,7 +14,7 @@ from typing import Any
 from ..graph import widgets as w
 
 MAX_COMBO_CHOICES = 24
-MAX_TOOLTIP_CHARS = 160  # tooltips are rarely needed to wire a node correctly
+MAX_TOOLTIP_CHARS = 600  # long enough for a tooltip that explains each combo option
 MAX_TRIGGER_TAGS = 15
 
 # An autogrow container can declare up to 50 synthesized slot names. The names

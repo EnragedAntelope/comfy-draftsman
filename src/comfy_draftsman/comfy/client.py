@@ -525,6 +525,8 @@ class ComfyClient:
         ]
         if cached:
             result["cached_nodes"] = cached  # popped by the server; see _sampling_cached
+        if starts:
+            result["ran_nodes"] = sorted({nid for _, nid in starts})  # popped by the server sweep
         if data_outputs:
             # non-file return values (generated text, written paths, counts) -
             # omitted entirely when empty so the common case costs nothing

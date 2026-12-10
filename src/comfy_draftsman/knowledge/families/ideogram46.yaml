@@ -1,0 +1,53 @@
+family: ideogram46
+display_name: Ideogram 4.6
+# Ideogram 4.6 open weights: ONE UNet with BasicGuider (no CFG, no
+# unconditional model), unlike Ideogram 4's dual-UNet DualModelGuider. The
+# "ideogram_4.6" patterns are longer than ideogram4's "ideogram_4", so 4.6
+# files detect here.
+detect:
+  checkpoint_patterns: ["ideogram_4.6", "ideogram4.6", "ideogram-4.6", "ideogram46"]
+loader: unet_clip_vae
+components:
+  text_encoders: ["qwen3vl_8b_int8_convrot (CLIPLoader, type=ideogram4); bf16 also loads"]
+  vae: "flux2-vae.safetensors"
+  magic_prompt_lora: "qwen3vl_8b_ideogram_4.6_magic_prompt_lora_bf16 - clip-only LoRA the magic-prompt node needs"
+latent_node: EmptyFlux2LatentImage
+multiple_of: 16
+sampling:
+  cfg: {min: 1, max: 1, default: 1}
+  steps: {default: 12}
+  samplers: [euler]
+native_resolution:
+  max_mp: 16
+  note: >-
+    Up to 16 MP total, sides a multiple of 16 (edit references a multiple of
+    32), aspect up to 6:1. Photos: 4 MP is the sweet spot; 8 MP adds a little
+    hand and skin detail; 2 MP for drafts.
+notes:
+  loaders: >-
+    UNETLoader ideogram_4.6_{int8_convrot|dev_bf16} (one model, no
+    unconditional UNet), CLIPLoader qwen3vl_8b_int8_convrot type=ideogram4,
+    VAELoader flux2-vae. The model goes straight into BasicGuider.
+  sampling: >-
+    12 steps, euler, no CFG: BasicGuider + SamplerCustomAdvanced with
+    Ideogram4Scheduler (mu 1.25, std 2.25, alpha 0.25). The Ideogram 4 floor's
+    cfg 7 / 20 steps / DualModelGuider does not apply.
+  magic_prompt: >-
+    Ideogram46MagicPrompt needs the clip WITH the magic-prompt LoRA (LoraLoader
+    strength_model 0, strength_clip 1): the LoRA is functional, never bypass it
+    while the magic prompt is on. Encode the caption with the clip WITHOUT the
+    LoRA. Locally tested for photos: it rewrites every prompt as a casual phone
+    snapshot, shrinks the subject and adds props - for photos send the prompt
+    verbatim or use an LLM prose caption instead.
+  first_run: >-
+    The first run compiles kernels once (about 10 minutes on an RTX 5090);
+    warm runs take about 25 s at 4 MP.
+  edit: >-
+    ReferenceMultiLatent (images.image0.., vae linked) gives positive,
+    negative and the latent; call the references "image 1", "image 2" in the
+    prompt. Ideogram46Snapback restores unchanged regions after decoding.
+research: >-
+  Floor written 2026-12-10 from the ComfyUI templates
+  image_ideogram_4_6_text_to_image / _image_edit
+  (https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-Comfy) and local renders
+  on an RTX 5090 (2026-12-09).

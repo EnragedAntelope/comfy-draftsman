@@ -51,6 +51,7 @@ from .graph.validate import (
     check_primitive_value,
     check_widget_value,
     executed_ids,
+    listed_spelling,
     validate,
     widget_type_problem,
 )
@@ -1850,6 +1851,37 @@ def _resolve_refs(op: dict[str, Any], refs: dict[str, int]) -> dict[str, Any]:
     return out
 
 
+def _clear_linked_text(
+    wf: Workflow, from_id: int, node_id: int, name: str, object_info: dict[str, Any]
+) -> str:
+    """A text widget now fed by a link keeps its old text, which the editor still
+    shows (a copied CreateExtraMetaData's 'simple'); blank it so only the link's
+    value reads. Returns a note naming the cleared text, or ''."""
+    node = wf.nodes.get(node_id)
+    source = wf.nodes.get(from_id)
+    if node is None or source is None or source.type == PRIMITIVE_TYPE:
+        return ""  # a PrimitiveNode mirrors the widget's value: keep it
+    sockets = {slot.name for slot in node.inputs}
+    try:
+        spec = widget_specs(node.type, object_info, node.widgets_values, sockets).get(name)
+        old = widgets_to_named(node.type, node.widgets_values, object_info, sockets).get(name)
+        if not (isinstance(spec, list | tuple) and spec and spec[0] == "STRING" and isinstance(old, str) and old):
+            return ""
+        if len(spec) > 1 and isinstance(spec[1], dict) and spec[1].get("default") == old:
+            return ""  # the schema default is not stale text; keep it for a later disconnect
+        if len(old) > _STALE_TEXT_MAX or any(c in old for c in "\n/%"):
+            # shortcut: length heuristic - a written prompt or path prefix survives a
+            # later disconnect; only a short leftover value ('simple') is cleared
+            return ""
+        wf.set_widget(node_id, name, "", object_info)
+    except (ValueError, KeyError, IndexError):
+        return ""
+    return f" - cleared its stale text {old!r} (the link supplies the value)"
+
+
+_STALE_TEXT_MAX = 40
+
+
 def _apply_ops(
     wf: Workflow,
     operations: list[dict[str, Any]],
@@ -1913,6 +1945,7 @@ def _apply_ops(
                 # selection; set_widget enforces option ordering at apply time
                 slots = all_slot_names(class_type, object_info)
                 widgets = _alias_control(widgets, slots)
+                widgets = {n: listed_spelling(class_type, n, v, object_info) for n, v in widgets.items()}
                 if bad := sorted(set(widgets) - set(slots)):
                     raise ValueError(
                         f"{class_type} has no widget(s) {bad}; widgets: {slots}"
@@ -1967,6 +2000,7 @@ def _apply_ops(
                 object_info,
                 force=bool(op.get("force")),
             )
+            cleared = _clear_linked_text(wf, int(op["from_node"]), int(op["to_node"]), op["to_input"], object_info)
             # a slot that didn't exist before and isn't a declared widget
             # was force-created as an undeclared (frontend-only) socket -
             # flag it so the caller knows to verify with a test run
@@ -1985,7 +2019,7 @@ def _apply_ops(
                     )
             applied.append(
                 f"connected #{op['from_node']}.{op['from_output']} -> "
-                f"#{op['to_node']}.{op['to_input']}{replaced}{undeclared_note}"
+                f"#{op['to_node']}.{op['to_input']}{replaced}{undeclared_note}{cleared}"
             )
         elif kind == "set_widget":
             node_id = int(op["node_id"])
@@ -2028,10 +2062,13 @@ def _apply_ops(
                 elif node.type in VIRTUAL_TYPES:
                     problem = None  # notes/reroutes/primitive control slots
                 else:
+                    sockets = {slot.name for slot in node.inputs}
+                    op = {**op, "value": listed_spelling(
+                        node.type, op["input"], op["value"], object_info, node.widgets_values, sockets
+                    )}
                     problem = check_widget_value(
                         node.type, op["input"], op["value"], object_info,
-                        node.widgets_values,
-                        {slot.name for slot in node.inputs},
+                        node.widgets_values, sockets,
                     )
                 if problem:
                     raise ValueError(f"{node.type} #{node_id}: {problem}")
@@ -2120,6 +2157,7 @@ def _apply_ops(
             else:
                 slots = all_slot_names(class_type, object_info)
                 widgets = _alias_control(widgets, slots)
+                widgets = {n: listed_spelling(class_type, n, v, object_info) for n, v in widgets.items()}
                 if bad := sorted(set(widgets) - set(slots)):
                     raise ValueError(
                         f"{class_type} has no widget(s) {bad}; widgets: {slots}; "
@@ -2521,6 +2559,8 @@ _QUEUE_BUSY_THRESHOLD = 2
 
 
 _SWEEP_MAX_RUNS = 24
+_SWEEP_TEXT_CHARS = 1200  # per text output per cell, as a plain run clips; repeats collapse
+_SWEEP_TEXT_BUDGET = 12_000  # whole sweep: past it each new text clips at 300
 _SWEEP_MAX_CROPS = 4
 _SWEEP_BUDGET_S = 3600.0  # ponytail: one fixed wall-clock cap for a whole sweep
 
@@ -2718,6 +2758,7 @@ def _sampling_cached(res: dict[str, Any], api: dict[str, Any], object_info: dict
     nodes (KSamplerSelect, SamplerLCM: output SAMPLER) are always cached and
     say nothing about whether sampling ran, so they don't count."""
     cached = res.pop("cached_nodes", None) or []
+    res.pop("ran_nodes", None)  # internal, like cached_nodes: the sweep reads it before this
     for nid in cached:
         cls = str(api.get(nid, {}).get("class_type", ""))
         if "sampler" not in cls.lower():
@@ -2748,6 +2789,62 @@ def _always_rerun(history: list[tuple[dict[str, Any], set[str], bool]], shared: 
             if all(str(src) in cached for src in feeds):
                 found[nid] = f"#{nid} {node.get('class_type')}"
     return list(found.values())
+
+
+# one node over this many seconds is almost always a first-run load or compile
+_FIRST_RUN_S = 120.0
+_FIRST_RUN_NOTE = (
+    "a node_s over 2 min is usually a one-time cost on the first run after a model "
+    "loads (kernel compile for int8/fp8/torch.compile, a cold disk read); run again "
+    "to time it warm before judging speed"
+)
+
+
+def _drive_seeds(api: dict[str, Any], seed: int, executed: set[str]) -> set[str]:
+    """Set every seed/noise_seed to ``seed``; a seed linked from a value node
+    (PrimitiveInt, a seed picker) sets that node's one int input instead - left
+    alone, every cell rendered identically. Returns 'node.input' names that run."""
+    hit: set[str] = set()
+    for nid, node in api.items():
+        for key in ("seed", "noise_seed"):
+            v = node["inputs"].get(key)
+            if isinstance(v, int) and not isinstance(v, bool):
+                node["inputs"][key] = seed
+                if nid in executed:
+                    hit.add(f"#{nid}.{key}")
+            elif isinstance(v, list) and len(v) == 2 and (src := api.get(str(v[0]))) is not None:
+                ints = [k for k, x in src["inputs"].items() if isinstance(x, int) and not isinstance(x, bool)]
+                # a pure value node only: one with a linked input computes (Int Add a+1)
+                if len(ints) == 1 and not any(isinstance(x, list) for x in src["inputs"].values()):
+                    src["inputs"][ints[0]] = seed
+                    if nid in executed:
+                        hit.add(f"#{v[0]}.{ints[0]} (feeds #{nid}.{key})")
+    return hit
+
+
+def _label_filenames(api: dict[str, Any], tag: str, object_info: dict[str, Any]) -> bool:
+    """Append the cell's label to every filename_prefix, so a sweep's files say
+    which cell made them (timestamped prefixes alone collide and mislead). A
+    linked prefix gets a core StringConcatenate spliced in front of the saver.
+    True when any prefix was labelled."""
+    label = re.sub(r"[^A-Za-z0-9._-]+", "-", tag).strip("-")
+    if not label:
+        return False
+    done = False
+    for nid, node in list(api.items()):
+        prefix = node["inputs"].get("filename_prefix")
+        if isinstance(prefix, str):
+            node["inputs"]["filename_prefix"] = f"{prefix}_{label}"
+            done = True
+        elif isinstance(prefix, list) and len(prefix) == 2 and "StringConcatenate" in object_info:
+            done = True
+            joiner = f"sweep_label_{nid}"
+            api[joiner] = {
+                "class_type": "StringConcatenate",
+                "inputs": {"string_a": prefix, "string_b": f"_{label}", "delimiter": ""},
+            }
+            node["inputs"]["filename_prefix"] = [joiner, 0]
+    return done
 
 
 def _output_ref(item: dict[str, Any]) -> str:
@@ -2855,6 +2952,9 @@ async def _run_sweep(
     first_image: PILImage.Image | None = None
     history: list[tuple[dict[str, Any], set[str], bool]] = []  # (api, cached ids, shared queue) per run
     seeded: set[str] = set()  # node.widget a sweep seed reached in a node that runs
+    seen_text: dict[tuple[str, str], str] = {}  # (node id, text) -> first cell that produced it
+    text_clipped = labelled = False
+    text_used = 0  # chars of sweep text shown so far: past the budget each text clips harder
     started = time.monotonic()
     for label, api, problem in prepared:
         if api is None:
@@ -2872,14 +2972,8 @@ async def _run_sweep(
                 continue
             run_api = copy.deepcopy(api)
             if seed is not None:
-                executed = _api_executed(run_api, object_info)
-                for nid, node in run_api.items():
-                    for key in ("seed", "noise_seed"):
-                        v = node["inputs"].get(key)
-                        if isinstance(v, int) and not isinstance(v, bool):
-                            node["inputs"][key] = seed
-                            if nid in executed:
-                                seeded.add(f"#{nid}.{key}")
+                seeded |= _drive_seeds(run_api, seed, _api_executed(run_api, object_info))
+            labelled |= _label_filenames(run_api, tag, object_info)
             try:
                 queue = await _client().get_queue()
                 if queue.get("queue_running") or queue.get("queue_pending"):
@@ -2903,13 +2997,27 @@ async def _run_sweep(
             if res.get("node_s"):
                 entry["node_s"] = dict(list(res["node_s"].items())[:3])
             if data := res.get("data_outputs"):
-                # generated text per cell (an LLM prompt, a Show Text); clipped, many cells share the budget
-                entry["data_outputs"] = {
-                    nid: (s if len(s := json.dumps(v, ensure_ascii=False)) <= 300 else s[:300] + "...")
-                    for nid, v in list(data.items())[:4]
-                }
+                # generated text per cell (an LLM prompt, a Show Text): a repeat names
+                # the cell it matches; a long one is clipped (get_run_status full_output)
+                shown: dict[str, str] = {}
+                for nid, v in list(data.items())[:4]:
+                    s = json.dumps(v, ensure_ascii=False)
+                    if (nid, s) in seen_text:
+                        shown[nid] = f"same as {seen_text[nid, s]}"
+                        continue
+                    seen_text[nid, s] = tag
+                    cap = _SWEEP_TEXT_CHARS if text_used < _SWEEP_TEXT_BUDGET else 300
+                    if len(s) > cap:
+                        s, text_clipped = s[:cap] + "...", True
+                    text_used += len(s)
+                    shown[nid] = s
+                entry["data_outputs"] = shown
             if res["status"] == "success":
-                history.append((run_api, set(res.get("cached_nodes") or []), bool(entry.get("shared_queue"))))
+                # only nodes that ran: a dead-end or unselected node is never cached
+                # either, so it read as re-run (ComfyUI's executing events say what ran)
+                executed = set(res.get("ran_nodes") or []) or _api_executed(run_api, object_info)
+                ran = {k: v for k, v in run_api.items() if k in executed}
+                history.append((ran, set(res.get("cached_nodes") or []), bool(entry.get("shared_queue"))))
             if _sampling_cached(res, run_api, object_info):
                 entry["sampling_cached"] = True  # elapsed_s timed only what ran after it
             if files := [_output_ref(o) for o in res.get("outputs") or [] if o.get("filename")]:
@@ -2959,12 +3067,27 @@ async def _run_sweep(
         out["frozen"] = frozen
     if any(s is not None for s in seeds):
         out["seeded"] = sorted(seeded)[:12] or (
-            "none: no seed/noise_seed widget runs"
+            "none: no seed/noise_seed widget (or int value node feeding one) runs"
             + (" after the freeze, so seeds change nothing and a filename's %seed% "
-               "(or %Node.seed%) placeholder saves empty" if frozen else "")
+               "(or %Node.seed%) placeholder saves empty" if frozen else
+               " - WARNING: the seeds change nothing, so same-variant cells render identically; "
+               "vary the seed with a variant op (set_widget on the node that holds it)"
+               if len(seeds) > 1 else "")
         )
     if any(r.get("files") for r in runs):
-        out["hint"] = "each run's files are LoadImage-ready refs ('name.png [output]'): set_widget a LoadImage image to one to reuse a render - no upload needed"
+        out["hint"] = (
+            "each run's files are LoadImage-ready refs ('name.png [output]'): set_widget a "
+            "LoadImage image to one to reuse a render - no upload needed"
+            + (". Each filename_prefix ends with its cell's label (_v1-s42)" if labelled else "")
+        )
+    if text_clipped:
+        out["text_hint"] = (
+            f"long text outputs are clipped ({_SWEEP_TEXT_CHARS} chars, 300 once the sweep's "
+            "text passes its budget); "
+            "get_run_status(prompt_id=<run's prompt_id>, full_output=<node id>) returns one whole"
+        )
+    if any(s >= _FIRST_RUN_S for r in runs for s in (r.get("node_s") or {}).values()):
+        out["first_run_note"] = _FIRST_RUN_NOTE
     if any("sampling_s" in r or "node_s" in r for r in runs):
         out["timing_note"] = (
             "sampling_s = sampler/detailer step time x steps, without model loads; compare "
@@ -3261,6 +3384,8 @@ async def run_workflow(
     result.update(warn)
     if _sampling_cached(result, api, object_info) and "elapsed_s" in result:
         result["elapsed_note"] = "sampling was reused from ComfyUI's cache - elapsed_s excludes it"
+    if any(s >= _FIRST_RUN_S for s in (result.get("node_s") or {}).values()):
+        result["first_run_note"] = _FIRST_RUN_NOTE
     # ComfyUI ran only part of the graph (some nodes rejected at queue time): keep
     # relocating/previewing whatever DID render, but downgrade to "partial" so the
     # dropped outputs aren't mistaken for a clean run.
@@ -4148,8 +4273,25 @@ def _trim_published_surface() -> int:
     return trimmed
 
 
+def _forbid_unknown_args() -> int:
+    """Reject an argument a tool doesn't take instead of dropping it: pydantic
+    ignores extras, so list_templates(query=...) silently listed everything.
+    Validation only - the published schema (Tool.parameters) is untouched, so
+    this costs no tokens. Best-effort against a private attribute, like
+    _trim_published_surface."""
+    count = 0
+    with contextlib.suppress(AttributeError, TypeError):
+        for tool in mcp._tool_manager._tools.values():
+            model = tool.fn_metadata.arg_model
+            model.model_config["extra"] = "forbid"
+            model.model_rebuild(force=True)
+            count += 1
+    return count
+
+
 # Import time, after every @mcp.tool above has registered.
 _trim_published_surface()
+_forbid_unknown_args()
 
 
 def main() -> None:
