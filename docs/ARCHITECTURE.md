@@ -44,8 +44,16 @@ UI JSON (schema 0.4/1.0)
 ```
 
 - **Validation gates:** `run_workflow` and `save_workflow` refuse on
-  `validate()` errors unless `allow_invalid=True`; both refresh `object_info`
-  first so combo checks see the current model files. `lint()` never blocks.
+  `validate()` errors unless `allow_invalid=True`. They, `validate_workflow`,
+  `diagnose_workflow` and a template `create_workflow` validate against the
+  cached `object_info` and re-read it only when that finds an error
+  (`server._validated`), so a model file added mid-session still passes. A
+  full re-read is not cheap: ComfyUI rescans every model folder (1-2 s per
+  loader class on a large install, the per-class endpoint included) and
+  answers no other request meanwhile, which is what made calls queue behind
+  each other. A file deleted mid-session is caught by ComfyUI's own /prompt
+  check. Sweeps, `port_workflow` and `upload_image` still refresh up front.
+  `lint()` never blocks.
 - **Write-time value checks:** `edit_workflow`'s `set_widget`/`add_node` ops
   reject invalid widget values (combo membership, ranges, types) immediately
   via `validate.check_widget_value`, with closest-match suggestions; a per-op
