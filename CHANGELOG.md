@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.25.20 - stall and fast-path feedback
+
+### Fixed
+
+- `validate_workflow`, `diagnose_workflow`, `run_workflow`, `save_workflow`
+  and a template `create_workflow` no longer re-read the full `/object_info`
+  on every call, only when validation against the cache finds an error.
+  ComfyUI answers nothing else while it builds that document (20 MB, 2.5-4 s
+  here, longer on a busy install), so every refresh stalled every other call.
+  A clean validate went from about 3 s to 0.01 s.
+
+### Added
+
+- `import_workflow(workflow_json=...)` takes a JSON object as well as its
+  text, so an agent need not escape a whole graph or write a temp file.
+- `organize_workflow` names the green knobs (`applied.knobs`, `#id title`),
+  not just their count.
+- The server instructions name the fastest build path: one API-format
+  `import_workflow`, then organize/validate/run/save.
+- README troubleshooting: why calls can wait on ComfyUI, and that a scripted
+  client must await long calls.
+
+### Not changed
+
+- `check_setup` holds no state; a slow call after it was not reproducible
+  (0.00 s `tools/list` after it). The server already answers requests
+  concurrently; the stalls came from ComfyUI's object_info builds.
+- No tool-wide timeout: HTTP calls already stop at `DRAFTSMAN_TIMEOUT`, and
+  a cap on whole tools would cut off legitimate renders and sweeps.
+- No per-class refresh: ComfyUI's `/object_info/<class>` rescans the model
+  folder too (LoraLoader 2 s), so it is not cheaper for loader-heavy graphs.
+
 ## 0.25.19 - 0.25.18 follow-ups
 
 ### Fixed

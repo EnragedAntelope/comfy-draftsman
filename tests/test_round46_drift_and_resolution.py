@@ -120,6 +120,12 @@ async def test_clean_import_has_no_drift_key(isolated):
     assert "widget_drift" not in result
 
 
+async def test_import_takes_a_json_object(isolated):
+    """An agent can pass the workflow as an object, not only as escaped text."""
+    result = await server.import_workflow(workflow_json=_patch_wf([True, 0.5, "a"]).to_ui())
+    assert "workflow_id" in result and "error" not in result
+
+
 # --- set_resolution ---------------------------------------------------------
 
 def _size_graph():

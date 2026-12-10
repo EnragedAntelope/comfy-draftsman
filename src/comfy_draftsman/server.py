@@ -144,18 +144,18 @@ mcp = MCPServer(
     lifespan=_lifespan,
     version=__version__,
     instructions=(
-        "Draft, repair, port, validate, run, and SAVE ComfyUI workflows against the "
-        "user's local ComfyUI instance. Run organize_workflow before save_workflow on a "
+        "Draft, repair, port, validate, run and SAVE workflows on the user's "
+        "ComfyUI. Run organize_workflow before save_workflow on a "
         "graph you built; it re-lays out everything, so keep a user's hand-arranged "
         "layout (place new nodes with set_pos). Ground truth is the live instance "
         "(search_nodes/get_node_info/list_models); list_templates has the best starts "
-        "for current models. Batch "
-        "get_node_info lookups (it takes a list) in ONE call. For a workflow already "
-        "saved in ComfyUI, use list_workflows then import_workflow(name=...) - never "
-        "ask for pasted JSON. get_model_guidance has tuned per-family settings; "
-        "persist anything you research with record_learning. A GENERATED positive "
-        "prompt (wildcards/concatenators) should pass through a Show Text node before "
-        "the encoder (lint: no-prompt-preview). When modernizing, name any capability "
+        "for current models. get_node_info takes a list: batch in ONE call. "
+        "Saved workflow: list_workflows then import_workflow(name=...) - never ask "
+        "for pasted JSON. New graph: import_workflow(workflow_json=<API-format "
+        "object>) beats add_node chains. get_model_guidance has tuned per-family "
+        "settings; save what you research with record_learning. Show a GENERATED "
+        "positive prompt (wildcards/concatenators) in a Show Text node before the "
+        "encoder (lint: no-prompt-preview). When modernizing, name any capability "
         "LOST before dropping nodes - never silently."
     ),
 )
@@ -348,6 +348,20 @@ def _check_output_ref(filename: str, subfolder: str) -> str | None:
 
 async def _object_info(refresh: bool = False) -> dict[str, Any]:
     return await _client().get_object_info(refresh=refresh)
+
+
+async def _validated(wf: Workflow) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """validate() against the cached object_info, re-read only when that finds
+    an error: combos list model files, so a stale cache can wrongly block a file
+    added mid-session. A refresh costs seconds (ComfyUI rescans every model
+    folder and answers no other request meanwhile), so a clean graph never pays
+    it; a file deleted mid-session is still refused by ComfyUI's own /prompt."""
+    object_info = await _object_info()
+    findings = validate(wf, object_info)
+    if any(f["level"] == "error" for f in findings):
+        object_info = await _object_info(refresh=True)
+        findings = validate(wf, object_info)
+    return object_info, findings
 
 
 def _wf(workflow_id: str) -> Workflow:
@@ -1091,10 +1105,7 @@ async def create_workflow(title: str, template: str = "") -> dict[str, Any]:
     _persist(workflow_id)
     result = _summary(workflow_id, wf)
     if template:
-        errors = [
-            f for f in validate(wf, await _object_info(refresh=True))
-            if f["level"] == "error"
-        ]
+        errors = [f for f in (await _validated(wf))[1] if f["level"] == "error"]
         if errors:
             capped = _cap_findings(errors)
             result.update(
@@ -1384,16 +1395,15 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
 
 @mcp.tool(annotations=_EDIT_LOCAL)
 async def import_workflow(
-    workflow_json: str = "", name: str = "", title: str = "", file_path: str = ""
+    workflow_json: str | dict[str, Any] = "", name: str = "", title: str = "", file_path: str = ""
 ) -> dict[str, Any]:
     """Import an existing workflow into the session. Provide exactly ONE source:
 
-    - `workflow_json`: paste the JSON inline (UI format with nodes/links, or API
-      format {id: {class_type, inputs}})
-    - `name`: load straight from ComfyUI's workflow browser (see list_workflows) -
-      preferred for large files, no pasting needed
-    - `file_path`: read a local .json file
-    Use for beautifying/diagnosing/porting outside work."""
+    - `workflow_json`: inline JSON, object or text (UI format with nodes/links,
+      or API format {id: {class_type, inputs}})
+    - `name`: load from ComfyUI's workflow browser (see list_workflows) -
+      preferred for large files
+    - `file_path`: read a local .json file"""
     sources = [workflow_json, name, file_path]
     if sum(bool(s) for s in sources) != 1:
         return {
@@ -1418,6 +1428,8 @@ async def import_workflow(
         except ValueError as e:
             return {"error": str(e)}
         title = title or name.replace("\\", "/").rsplit("/", 1)[-1]
+    elif isinstance(workflow_json, dict):
+        data = workflow_json
     else:
         try:
             data = json.loads(workflow_json)
@@ -2461,8 +2473,8 @@ async def validate_workflow(workflow_id: str) -> dict[str, Any]:
     range, combo/model-file values actually present (with closest-match suggestions),
     required inputs connected. Fix errors before run_workflow."""
     wf = _wf(workflow_id)
-    object_info = await _object_info(refresh=True)
-    findings = validate(wf, object_info) + await _lora_base_findings(wf, object_info)
+    object_info, findings = await _validated(wf)
+    findings += await _lora_base_findings(wf, object_info)
     capped = _cap_findings(findings)
     errors = [f for f in findings if f["level"] == "error"]
     return {
@@ -2485,7 +2497,7 @@ async def diagnose_workflow(workflow_id: str) -> dict[str, Any]:
     classes (which pack provides them, how to install). Apply fixes via
     edit_workflow, or port_workflow for model-family moves."""
     wf = _wf(workflow_id)
-    findings = validate(wf, await _object_info(refresh=True))
+    findings = (await _validated(wf))[1]
     missing = sorted({f["class_type"] for f in findings if f["code"] == "missing-node-class"})
     registry_result: dict[str, Any] = {}
     capability_impact: list[dict[str, Any]] = []
@@ -3280,11 +3292,11 @@ async def run_workflow(
             wf, workflow_id, sweep, timeout_seconds, save_dir, front, confirm_spend, ctx, return_preview,
             allow_invalid,
         )
-    # refresh: combo choices embed the installed model files, so a stale cache
-    # can wave through (or wrongly block) model-name widgets
-    object_info = await _object_info(refresh=True)
-    if not allow_invalid:
-        errors = [f for f in validate(wf, object_info) if f["level"] == "error"]
+    if allow_invalid:
+        object_info = await _object_info()
+    else:
+        object_info, findings = await _validated(wf)
+        errors = [f for f in findings if f["level"] == "error"]
         if errors:
             capped = _cap_findings(errors)
             return {
@@ -3856,8 +3868,7 @@ async def save_workflow(
     if not name.strip():
         return {"error": "name must not be empty"}
     wf = _wf(workflow_id)
-    object_info = await _object_info(refresh=True)
-    findings = validate(wf, object_info)
+    object_info, findings = await _validated(wf)
     # headless errors (pack JS widgets) break only a raw-API run; the saved
     # file works in the ComfyUI editor, which is what this tool produces
     errors = [f for f in findings if f["level"] == "error" and not f.get("headless")]

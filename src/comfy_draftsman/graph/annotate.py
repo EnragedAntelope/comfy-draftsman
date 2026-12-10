@@ -644,13 +644,13 @@ def _is_knob(wf: Workflow, node: Node, object_info: dict[str, Any], stage: str |
     )
 
 
-def _paint_knobs(wf: Workflow, object_info: dict[str, Any], stage_of_key: dict[int, str]) -> int:
-    """Highlight user-editable knobs green. Returns how many nodes were painted."""
-    painted = 0
+def _paint_knobs(wf: Workflow, object_info: dict[str, Any], stage_of_key: dict[int, str]) -> list[str]:
+    """Highlight user-editable knobs green. Returns the painted nodes, '#id title'."""
+    painted: list[str] = []
     for node in wf.nodes.values():
         if _is_knob(wf, node, object_info, stage_of_key.get(node.id)):
             node.color, node.bgcolor = GREEN
-            painted += 1
+            painted.append(f"#{node.id} {node.title or node.type}")
         elif (node.color, node.bgcolor) == GREEN:
             # organize is idempotent, so a node that STOPPED being a knob (its
             # prompt got wired from upstream, say) must lose the "touch me"
@@ -1142,7 +1142,8 @@ def annotate(
             "groups": [f"#{g.id} {g.title}" for g in wf.groups],
             "guidance_notes_added": notes_added,
             "nodes_retitled": titled,
-            "knobs_highlighted_green": painted,
+            "knobs_highlighted_green": len(painted),
+            "knobs": painted[:20],
             "foreign_notes_parked": len(foreign_parked),
         },
     }

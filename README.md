@@ -182,6 +182,14 @@ the mutating tools like `run_workflow` / `save_workflow`).
   disabled per project (`~/.claude.json` → your project → `disabledMcpServers`).
   `check_setup` can't report that, because a disabled server never runs — re-enable
   it from `/mcp`.
+- **Calls hang or answers stop arriving.** The server answers requests
+  concurrently, but ComfyUI does not: while it builds `/object_info` (it rescans
+  every model folder, seconds on a large install) it answers nothing else, so a
+  call made then waits. Draftsman re-reads `/object_info` only when a validation
+  finds an error. A render with `wait=True` can run for minutes; a scripted
+  client must be able to await a long call (some stdio clients stop delivering
+  responses after about 30 s while the server is fine). Use `run_workflow(wait=False)`
+  plus `get_run_status`, or restart the client process tree after a wedge.
 
 ## Tools
 
