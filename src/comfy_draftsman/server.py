@@ -1138,7 +1138,7 @@ async def list_workflows(search: str = "") -> dict[str, Any]:
 # loads the one the agent picks.
 
 _FIND_CONCURRENCY = 8      # parallel userdata GETs; a big library shouldn't serialize
-_FIND_SCAN_CAP = 400       # hard ceiling on files profiled per call
+_FIND_SCAN_CAP = 1000      # newest files profiled per call; cached ones cost no read
 _FIND_PROMPT_HINT = 100    # chars of a positive prompt echoed back for context
 
 # A base-model value is identified by its widget NAME (positional widgets are
@@ -1481,6 +1481,49 @@ def _present_match(p: dict[str, Any], score: int, matched: list[str]) -> dict[st
     return out
 
 
+# path -> (modified, size, profile). A profile reads widgets through object_info,
+# so the cache holds only for the object_info object it was built with.
+_PROFILE_CACHE: dict[str, Any] = {"object_info": None, "profiles": {}}
+
+
+async def _cached_profiles(
+    entries: list[dict[str, Any]], object_info: dict[str, Any], learned: Path
+) -> list[dict[str, Any]]:
+    """Profiles for the listed workflow files, fetching only those new or changed
+    since the last call (a repeat find_workflow costs no file reads). A file
+    with no modified time (older ComfyUI) is never cached. Unreadable or
+    malformed files are left out."""
+    if _PROFILE_CACHE["object_info"] is not object_info:
+        _PROFILE_CACHE.update(object_info=object_info, profiles={})
+    cache: dict[str, tuple[Any, Any, dict[str, Any]]] = _PROFILE_CACHE["profiles"]
+    sem = asyncio.Semaphore(_FIND_CONCURRENCY)
+
+    async def _one(entry: dict[str, Any]) -> dict[str, Any] | None:
+        path, stamp = entry["path"], (entry["modified"], entry["size"])
+        hit = cache.get(path)
+        if entry["modified"] and hit and hit[:2] == stamp:
+            return hit[2]
+        name = path[:-5] if path.endswith(".json") else path
+        async with sem:
+            try:
+                data = await _client().get_userdata_workflow(name)
+            except Exception:
+                return None  # unreachable/renamed/corrupt: skipped
+        try:
+            profile = _profile_workflow(name, data, object_info, learned) if isinstance(data, dict) else None
+        except Exception:
+            profile = None
+        if profile is not None and entry["modified"]:
+            cache[path] = (*stamp, profile)
+        return profile
+
+    results = await asyncio.gather(*(_one(e) for e in entries))
+    listed = {e["path"] for e in entries}
+    for path in [p for p in cache if p not in listed]:  # deleted or renamed files
+        del cache[path]
+    return [p for p in results if p is not None]
+
+
 @mcp.tool(annotations=_READ_INSTANCE)
 async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
     """Find saved workflows that already DO what you're about to build (reuse beats
@@ -1492,8 +1535,8 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
     intent = (intent or "").strip()
     if not intent:
         return {"error": "describe what you want, e.g. 'flux portrait with a face detailer at 1024'"}
-    names = [n[:-5] if n.endswith(".json") else n for n in await _client().list_userdata_workflows()]
-    if not names:
+    entries = await _client().list_userdata_workflow_info()
+    if not entries:
         return {
             "intent": intent,
             "matches": [],
@@ -1502,31 +1545,15 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
         }
     object_info = await _object_info()
     learned = _config().learned_dir
-    scan = names[:_FIND_SCAN_CAP]
-
-    sem = asyncio.Semaphore(_FIND_CONCURRENCY)
-
-    async def _load(nm: str) -> tuple[str, Any]:
-        async with sem:
-            try:
-                return nm, await _client().get_userdata_workflow(nm)
-            except Exception:
-                return nm, None  # unreachable/renamed/corrupt: skipped below
-
-    loaded = await asyncio.gather(*(_load(n) for n in scan))
+    # newest first, so a library past the cap drops its oldest files, not z-names
+    entries.sort(key=lambda e: -e["modified"])
+    scan = entries[:_FIND_SCAN_CAP]
+    profiles = await _cached_profiles(scan, object_info, learned)
+    skipped = len(scan) - len(profiles)
 
     tokens = _intent_tokens(intent)
     ranked: list[tuple[int, dict[str, Any], list[str]]] = []
-    skipped = 0
-    for nm, data in loaded:
-        if not isinstance(data, dict):
-            skipped += 1
-            continue
-        try:
-            profile = _profile_workflow(nm, data, object_info, learned)
-        except Exception:
-            skipped += 1
-            continue
+    for profile in profiles:
         score, matched = _score_profile(profile, tokens)
         if score > 0:
             ranked.append((score, profile, matched))
@@ -1538,8 +1565,8 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
     result: dict[str, Any] = {"intent": intent, "scanned": len(scan) - skipped, "matches": matches}
     if skipped:
         result["skipped"] = skipped
-    if len(names) > len(scan):
-        result["note"] = f"profiled the first {len(scan)} of {len(names)} saved workflows"
+    if len(entries) > len(scan):
+        result["note"] = f"profiled the {len(scan)} most recently changed of {len(entries)} saved workflows"
     if matches:
         result["hint"] = "import_workflow(name=...) loads a match into the session - no pasting"
     else:
@@ -4284,6 +4311,7 @@ async def record_learning(
         path = knowledge.save_learning(_config().learned_dir, family, updates, source)
     except ValueError as e:
         return {"saved": False, "error": str(e)}
+    _PROFILE_CACHE["object_info"] = None  # a new detect block can change find_workflow's families
     result: dict[str, Any] = {"saved": str(path), "updated": _leaf_keys(updates)[:20]}
     if replaced:
         result["replaced"] = replaced[:20]

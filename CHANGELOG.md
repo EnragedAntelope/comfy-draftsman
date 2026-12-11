@@ -15,6 +15,14 @@
   name, family or base model 3, text encoder, LoRA or feature tag 2, prompt
   text 1. A common prompt word ("portrait") no longer ties a workflow of
   another model with one that matches the requested model.
+- `find_workflow` profiles the most recently changed workflows first (it
+  took the first 400 in name order, so a library past that never saw its
+  newest files) and caches each profile by modified time and size: a repeat
+  search reads only changed files (about 30 s cold, 0.15 s warm on a
+  300-file library). The scan cap is now 1000; `record_learning` clears the
+  cache, since family guidance feeds the profile.
+- `list_workflows` and `find_workflow` skip non-JSON files in the workflows
+  folder (a `.md` notes file was listed and then fetched as `.md.json`).
 
 ### Added
 

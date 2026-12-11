@@ -188,6 +188,65 @@ def test_subgraph_prompts_and_models_are_profiled():
     assert p["base_models"] == ["z_image_turbo_bf16.safetensors"]
 
 
+class _CountingClient:
+    def __init__(self, files):
+        self.files, self.reads = files, []  # {path: (modified, data)}
+
+    async def list_userdata_workflow_info(self):
+        return [{"path": p, "modified": m, "size": 1} for p, (m, _) in self.files.items()]
+
+    async def get_userdata_workflow(self, name):
+        self.reads.append(name)
+        return self.files[f"{name}.json"][1]
+
+
+async def test_profiles_are_cached_by_modified_time_and_scanned_newest_first(monkeypatch, tmp_path):
+    def wf(prompt):
+        return _graph([(1, "CLIPTextEncode", [prompt], [("clip", "CLIP")], ["CONDITIONING"]),
+                       (2, "KSampler", [], [("positive", "CONDITIONING")], ["LATENT"])], [(1, 0, 2, "positive")])
+
+    client = _CountingClient({"old.json": (100, wf("an old red barn")), "new.json": (200, wf("a new red car"))})
+    from comfy_draftsman.config import Config
+
+    cfg = Config(comfyui_url="http://comfy.test", session_dir=tmp_path / "s", learned_dir=tmp_path / "learned")
+    monkeypatch.setattr(server._State, "config", cfg)
+    monkeypatch.setattr(server, "_client", lambda: client)
+    monkeypatch.setattr(server, "_object_info", lambda: _async(TXT))
+    monkeypatch.setattr(server, "_FIND_SCAN_CAP", 1)
+    first = await server.find_workflow("red")
+    assert [m["name"] for m in first["matches"]] == ["new"] and "most recently changed" in first["note"]
+    monkeypatch.setattr(server, "_FIND_SCAN_CAP", 10)
+    await server.find_workflow("red")
+    await server.find_workflow("barn")
+    assert client.reads == ["new", "old"]  # each file read once; repeats hit the cache
+    client.files["new.json"] = (300, wf("a new blue car"))
+    assert (await server.find_workflow("blue"))["matches"][0]["name"] == "new"
+    assert client.reads[-1] == "new"  # a changed file is read again
+    del client.files["old.json"]
+    await server.find_workflow("red")
+    assert "old.json" not in server._PROFILE_CACHE["profiles"]
+
+
+async def _async(value):
+    return value
+
+
+async def test_client_lists_workflow_info():
+    import httpx
+    import respx
+
+    from comfy_draftsman.comfy.client import ComfyClient
+    from comfy_draftsman.config import Config
+
+    client = ComfyClient(Config(comfyui_url="http://comfy.test", session_dir=Path("."), learned_dir=Path(".")))
+    with respx.mock:
+        route = respx.get("http://comfy.test/api/userdata").mock(return_value=httpx.Response(
+            200, json=[{"path": "sub\\a.json", "size": 5, "modified": 9}, "b.json", {"path": "log.md"}]))
+        info = await client.list_userdata_workflow_info()
+    assert info == [{"path": "sub/a.json", "modified": 9, "size": 5}, {"path": "b.json", "modified": 0, "size": 0}]
+    assert "full_info=true" in str(route.calls[0].request.url)
+
+
 def test_find_text_encoder_keys_and_video_markers():
     oi = OI | {
         "LTXAVTextEncoderLoader": {"input": {"required": {"text_encoder": [["gemma3.safetensors"]]}}, "output": []},

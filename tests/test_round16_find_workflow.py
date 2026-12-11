@@ -86,6 +86,9 @@ class FakeClient:
     async def list_userdata_workflows(self):
         return list(self._wfs)
 
+    async def list_userdata_workflow_info(self):
+        return [{"path": f"{n}.json", "modified": 0, "size": 0} for n in self._wfs]
+
     async def get_userdata_workflow(self, name):
         data = self._wfs[name]
         if isinstance(data, Exception):
