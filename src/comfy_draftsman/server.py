@@ -1421,25 +1421,32 @@ def _profile_workflow(
     }
 
 
-def _profile_haystack(p: dict[str, Any]) -> str:
-    parts = [p["name"], p.get("family") or ""]
-    parts += p["base_models"] + p.get("text_encoders", []) + p["loras"]
-    parts += p["resolutions"] + p["features"] + p["prompts"]
-    return " ".join(parts).lower()
+def _profile_fields(p: dict[str, Any]) -> list[tuple[int, str]]:
+    """(weight, lowercased text) per profile tier: what the workflow IS (name,
+    family, base model) outweighs what it uses (encoder, LoRAs, tags), which
+    outweighs what its prompt happens to say - a 'portrait' in some prompt must
+    not tie a Krea2 intent with a Krea2 workflow."""
+    tiers = (
+        (3, [p["name"], p.get("family") or ""] + p["base_models"]),
+        (2, p.get("text_encoders", []) + p["loras"] + p["resolutions"] + p["features"]),
+        (1, p["prompts"]),
+    )
+    return [(w, " ".join(parts).lower()) for w, parts in tiers]
 
 
 def _score_profile(p: dict[str, Any], tokens: set[str]) -> tuple[int, list[str]]:
-    """Heuristic relevance of a profile to the intent tokens: +1 per intent token
-    that appears anywhere in the profile, +2 when an intent word maps (via
-    synonyms) to a feature the workflow actually has. Returns (score, why)."""
-    haystack = _profile_haystack(p)
-    words = set(re.split(r"[^a-z0-9]+", haystack))
+    """Heuristic relevance of a profile to the intent tokens: each intent token
+    scores the weight of the best tier it appears in (3 name/family/base model,
+    2 encoder/LoRA/tags, 1 prompt), +2 when an intent word maps (via synonyms)
+    to a feature the workflow actually has. Returns (score, why)."""
+    fields = [(w, text, set(re.split(r"[^a-z0-9]+", text))) for w, text in _profile_fields(p)]
     matched: set[str] = set()
     score = 0
     for tok in tokens:
         # a short token ('to', '2x') must be a whole word, or it hits inside 'photo'
-        if tok in words or (len(tok) >= 3 and tok in haystack):
-            score += 1
+        hits = [w for w, text, words in fields if tok in words or (len(tok) >= 3 and tok in text)]
+        if hits:
+            score += max(hits)
             matched.add(tok)
     for tag in p["features"]:
         syns = _INTENT_SYNONYMS.get(tag)

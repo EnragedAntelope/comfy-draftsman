@@ -64,6 +64,16 @@ def test_find_indexes_text_encoders_and_skips_short_substrings():
     assert "text_encoders" in server._present_match(krea, 2, [])
 
 
+def test_model_hits_outrank_prompt_hits():
+    def prof(name, base, prompt):
+        return {"name": name, "family": None, "base_models": [base], "text_encoders": [], "loras": [],
+                "resolutions": [], "features": [], "prompts": [prompt], "nodes": 5}
+    tokens = server._intent_tokens("krea2 portrait photo")
+    krea = prof("my_flow", "krea2_turbo.safetensors", "a city street")
+    chroma = prof("Chroma Kaleidoscope", "chroma.safetensors", "a portrait photo of a woman")
+    assert server._score_profile(krea, tokens)[0] > server._score_profile(chroma, tokens)[0]
+
+
 def test_find_indexes_pack_loras_and_prompt_widgets():
     oi = OI | {"TextEncodeQwenImage21": {"input": {"required": {"prompt": ["STRING", {"multiline": True}]}},
                                          "output": ["CONDITIONING"]}}

@@ -11,6 +11,10 @@
   ambiguous.
 - `find_workflow` no longer matches a 1-2 letter intent word ("to") inside a
   longer word ("photo"), and drops more filler words.
+- `find_workflow` ranking weights each intent word by where it hits: workflow
+  name, family or base model 3, text encoder, LoRA or feature tag 2, prompt
+  text 1. A common prompt word ("portrait") no longer ties a workflow of
+  another model with one that matches the requested model.
 
 ### Added
 
