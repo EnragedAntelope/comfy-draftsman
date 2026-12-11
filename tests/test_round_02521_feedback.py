@@ -83,6 +83,101 @@ def test_find_indexes_pack_loras_and_prompt_widgets():
     assert p["loras"] == ["FK9_Style_v1.safetensors", "nice.safetensors"]
 
 
+TXT: dict[str, Any] = {
+    "CLIPTextEncode": {"input": {"required": {"text": ["STRING", {"multiline": True}], "clip": ["CLIP"]}},
+                       "output": ["CONDITIONING"]},
+    "KSampler": {"input": {"required": {"positive": ["CONDITIONING"], "negative": ["CONDITIONING"]}},
+                 "output": ["LATENT"]},
+}
+
+
+def _graph(nodes, links):
+    """nodes: (id, type, widgets, [(input name, type)], [output types]);
+    links: (origin id, origin slot, target id, input name)."""
+    out = []
+    for nid, ntype, wv, ins, outs in nodes:
+        out.append({"id": nid, "type": ntype, "widgets_values": wv,
+                    "inputs": [{"name": n, "type": t, "link": None} for n, t in ins],
+                    "outputs": [{"name": t, "type": t, "links": []} for t in outs]})
+    by_id = {n["id"]: n for n in out}
+    raw = []
+    for lid, (o, oslot, t, name) in enumerate(links, 1):
+        slot = next(i for i, s in enumerate(by_id[t]["inputs"]) if s["name"] == name)
+        by_id[t]["inputs"][slot]["link"] = lid
+        raw.append([lid, o, oslot, t, slot, by_id[t]["inputs"][slot]["type"]])
+    return {"nodes": out, "links": raw, "version": 0.4}
+
+
+def test_linked_prompt_text_is_followed_upstream():
+    enc = ("CLIPTextEncode", [""], [("clip", "CLIP"), ("text", "STRING")], ["CONDITIONING"])
+    data = _graph([
+        (1, "PrimitiveStringMultiline", ["a red fox in snow"], [], ["STRING"]),
+        (2, "StringConcatenate", [", "], [("string_a", "STRING"), ("string_b", "STRING")], ["STRING"]),
+        (3, "PrimitiveStringMultiline", ["golden hour light"], [], ["STRING"]),
+        (4, *enc),
+        (5, "CLIPTextEncode", ["blurry, low quality, cartoon"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (6, "KSampler", [], [("positive", "CONDITIONING"), ("negative", "CONDITIONING")], ["LATENT"]),
+        (7, "WanVideoNAG", [], [("conditioning", "CONDITIONING")], ["MODEL"]),
+    ], [(1, 0, 2, "string_a"), (3, 0, 2, "string_b"), (2, 0, 4, "text"),
+        (4, 0, 6, "positive"), (5, 0, 6, "negative"), (5, 0, 7, "conditioning")])
+    p = server._profile_workflow("wf", data, TXT, Path("."))
+    # concat parts, never the delimiter; the negative (also feeding NAG) is left out
+    assert p["prompts"] == ["a red fox in snow", "golden hour light"]
+
+
+def test_negative_through_a_conditioning_pass_through_is_left_out():
+    data = _graph([
+        (1, "CLIPTextEncode", ["a red fox in snow"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (2, "CLIPTextEncode", ["wrong anatomy, cartoon"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (3, "ReferenceLatent", [], [("conditioning", "CONDITIONING")], ["CONDITIONING"]),
+        (4, "CFGGuider", [], [("positive", "CONDITIONING"), ("negative", "CONDITIONING")], ["GUIDER"]),
+    ], [(1, 0, 4, "positive"), (2, 0, 3, "conditioning"), (3, 0, 4, "negative")])
+    assert server._profile_workflow("wf", data, TXT, Path("."))["prompts"] == ["a red fox in snow"]
+
+
+def test_nag_bypassed_and_unwired_encoders_are_left_out():
+    data = _graph([
+        (1, "CLIPTextEncode", ["a red fox in snow"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (2, "CLIPTextEncode", ["blurry, watermark"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (3, "CLIPTextEncode", ["bypassed text here"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (4, "CLIPTextEncode", ["unwired text here"], [("clip", "CLIP")], ["CONDITIONING"]),
+        (5, "LTX2_NAG", [], [("nag_cond_video", "CONDITIONING")], ["MODEL"]),
+        (6, "KSampler", [], [("positive", "CONDITIONING"), ("negative", "CONDITIONING")], ["LATENT"]),
+    ], [(1, 0, 6, "positive"), (2, 0, 5, "nag_cond_video"), (3, 0, 6, "negative")])
+    data["nodes"][2]["mode"] = 4
+    data["links"][2][4] = 0  # the bypassed encoder also feeds positive: mode alone must exclude it
+    assert server._profile_workflow("wf", data, TXT, Path("."))["prompts"] == ["a red fox in snow"]
+
+
+def test_show_text_beside_an_llm_beats_its_instruction():
+    data = _graph([
+        (1, "EA_LMStudio", ["You are a photographer. Write one image prompt."], [], ["STRING"]),
+        (2, "ShowText|pysssss", [["a lighthouse at dusk, long exposure"]], [("text", "STRING")], ["STRING"]),
+        (3, "CLIPTextEncode", [""], [("clip", "CLIP"), ("text", "STRING")], ["CONDITIONING"]),
+    ], [(1, 0, 2, "text"), (1, 0, 3, "text")])
+    assert server._profile_workflow("wf", data, TXT, Path("."))["prompts"] == ["a lighthouse at dusk, long exposure"]
+
+
+def test_getnode_text_resolves_through_its_setnode():
+    data = _graph([
+        (1, "PrimitiveStringMultiline", ["a quiet harbor at dawn"], [], ["STRING"]),
+        (2, "SetNode", ["prompt"], [("STRING", "STRING")], ["STRING"]),
+        (3, "GetNode", ["prompt"], [], ["STRING"]),
+        (4, "CLIPTextEncode", [""], [("clip", "CLIP"), ("text", "STRING")], ["CONDITIONING"]),
+    ], [(1, 0, 2, "STRING"), (3, 0, 4, "text")])
+    assert server._profile_workflow("wf", data, TXT, Path("."))["prompts"] == ["a quiet harbor at dawn"]
+
+
+def test_subgraph_prompts_and_models_are_profiled():
+    import json
+    root = Path(__file__).parent / "fixtures"
+    data = json.loads((root / "subgraph_real_template.json").read_text(encoding="utf-8"))
+    oi = json.loads((root / "object_info_trimmed.json").read_text(encoding="utf-8"))
+    p = server._profile_workflow("wf", data, oi, Path("."))
+    assert p["prompts"] and p["prompts"][0].startswith("Giant blue and purple big billboard")
+    assert p["base_models"] == ["z_image_turbo_bf16.safetensors"]
+
+
 def test_find_text_encoder_keys_and_video_markers():
     oi = OI | {
         "LTXAVTextEncoderLoader": {"input": {"required": {"text_encoder": [["gemma3.safetensors"]]}}, "output": []},

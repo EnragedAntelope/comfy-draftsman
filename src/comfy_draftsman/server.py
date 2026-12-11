@@ -47,6 +47,7 @@ from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
+from .graph.subgraph import flatten
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
@@ -1213,6 +1214,112 @@ def _pack_lora_names(value: Any) -> list[str]:
     return []
 
 
+_LORA_STEMS: list[Any] = [None, {}]  # [the lora_name spec it was built from, stem -> file]
+
+
+def _lora_stems(object_info: dict[str, Any]) -> dict[str, str]:
+    """Installed LoRA file by lowercased stem, so a LoRA Manager name (stored
+    without extension) shows as its real file. Built once per object_info."""
+    spec = ((object_info.get("LoraLoader") or {}).get("input") or {}).get("required", {}).get("lora_name")
+    if _LORA_STEMS[0] is not spec:  # identity: the cached spec is kept alive here, so no id reuse
+        files = [f for f in combo_choices(spec) or [] if isinstance(f, str)]
+        _LORA_STEMS[:] = [spec, {_basename(f).rsplit(".", 1)[0].lower(): _basename(f) for f in files}]
+    return _LORA_STEMS[1]
+
+
+_TEXT_WALK_CAP = 40  # nodes visited per encoder; a prompt chain is rarely a dozen deep
+
+
+def _prose(value: Any) -> list[str]:
+    """Strings in a widgets_values tree that read as text (contain a space), so a
+    file name, combo value or regex pattern is not taken for a prompt."""
+    if isinstance(value, str):
+        return [value.strip()] if " " in value.strip() else []
+    if isinstance(value, list):
+        return [s for item in value for s in _prose(item)]
+    return []
+
+
+def _is_negative_input(name: str) -> bool:
+    """'negative', 'negative_prompt', NAG's 'nag_cond_video' and the like."""
+    name = name.lower()
+    return "negative" in name or name.startswith("nag")
+
+
+class _PromptReader:
+    """Reads the prompt text behind each conditioning node of one workflow.
+    Text reaches an encoder through links, so it walks them upstream: a Show
+    Text node's displayed (last generated) text wins, then the texts a node's
+    own text inputs lead to (concat, regex), then a source's longest prose."""
+
+    def __init__(self, wf: Workflow, object_info: dict[str, Any]) -> None:
+        self.wf, self.object_info = wf, object_info
+        self.fanout: dict[int, list[tuple[Any, str]]] = {}  # origin id -> (target node, input name)
+        for ln in wf.links.values():
+            target = wf.nodes.get(ln.target_id)
+            if target is not None and ln.target_slot < len(target.inputs):
+                self.fanout.setdefault(ln.origin_id, []).append((target, target.inputs[ln.target_slot].name))
+
+    def is_negative(self, node_id: int) -> bool:
+        """Reaches a 'negative' input and no 'positive' one, following conditioning
+        pass-throughs (ReferenceLatent, FluxGuidance) on the way; a NAG or
+        zero-out branch beside the sampler does not decide it."""
+        names: set[str] = set()
+        todo, seen = [node_id], {node_id}
+        while todo and len(seen) < _TEXT_WALK_CAP:
+            for target, name in self.fanout.get(todo.pop(), []):
+                if name == "positive" or _is_negative_input(name):
+                    names.add("positive" if name == "positive" else "negative")
+                elif target.id not in seen and any(str(o.type).upper() == "CONDITIONING" for o in target.outputs):
+                    seen.add(target.id)
+                    todo.append(target.id)
+        return "negative" in names and "positive" not in names
+
+    def encoder_texts(self, node: Any) -> list[str]:
+        """Its own unlinked text or prompt widget, else what its text inputs lead to."""
+        if node.type in self.object_info:
+            with contextlib.suppress(Exception):
+                named = widgets_to_named(node.type, node.widgets_values, self.object_info)
+                for key in ("text", "prompt"):
+                    slot, val = node.input_by_name(key), named.get(key)
+                    if isinstance(val, str) and val.strip() and (slot is None or slot.link is None):
+                        return [val.strip()]
+        seen = {node.id}
+        return [t for src in self._sources(node) for t in self._upstream(src, seen)]
+
+    def _sources(self, node: Any) -> list[int]:
+        """Origin ids of a node's linked text inputs; a KJNodes GetNode stands for
+        the SetNode of the same name, which links by name, not by wire."""
+        links = self.wf.links
+        if node.type == "GetNode" and node.widgets_values:
+            key = node.widgets_values[0]
+            setters = [n for n in self.wf.nodes.values() if n.type == "SetNode" and n.widgets_values[:1] == [key]]
+            return [links[i.link].origin_id for n in setters for i in n.inputs if i.link in links]
+        return [
+            links[i.link].origin_id
+            for i in node.inputs
+            if i.link in links
+            and (str(i.type).upper() in ("STRING", "*") or i.name in ("text", "prompt"))
+            and not _is_negative_input(i.name)
+        ]
+
+    def _upstream(self, node_id: int, seen: set[int]) -> list[str]:
+        node = self.wf.nodes.get(node_id)
+        if node is None or node_id in seen or len(seen) >= _TEXT_WALK_CAP:
+            return []
+        seen.add(node_id)
+        strings = _prose(node.widgets_values)
+        if is_text_display(node.type):
+            return [max(strings, key=len)] if strings else []
+        # a Show Text off this node holds what it produced (an LLM's prompt, a
+        # concat's joined text) - better than its instruction or its parts
+        shown = [s for t, _ in self.fanout.get(node_id, []) if is_text_display(t.type) for s in _prose(t.widgets_values)]
+        if shown:
+            return [max(shown, key=len)]
+        found = [t for src in self._sources(node) for t in self._upstream(src, seen)]
+        return found or ([max(strings, key=len)] if strings else [])
+
+
 def _intent_tokens(text: str) -> set[str]:
     return {
         t
@@ -1240,12 +1347,28 @@ def _profile_workflow(
     loras: list[str] = []
     resolutions: list[str] = []
     prompts: list[str] = []
-    # LoRA Manager names carry no extension: show the installed file when one matches
-    installed = combo_choices(
-        ((object_info.get("LoraLoader") or {}).get("input") or {}).get("required", {}).get("lora_name")
-    ) or []
-    by_stem = {_basename(f).rsplit(".", 1)[0].lower(): _basename(f) for f in installed if isinstance(f, str)}
-    for node in wf.nodes.values():
+    by_stem = _lora_stems(object_info)
+    flat = wf
+    if wf.subgraph_defs():  # read loaders and prompts inside subgraphs too
+        with contextlib.suppress(Exception):
+            flat = flatten(wf, object_info)[0]
+    reader = _PromptReader(flat, object_info)
+    encoders = [
+        n for n in flat.nodes.values()
+        if n.mode == 0  # a muted or bypassed encoder's text is not used
+        and any(
+            str(o).upper() == "CONDITIONING"
+            for o in [o.type for o in n.outputs] or (object_info.get(n.type) or {}).get("output") or []
+        )
+    ]
+    # an unwired encoder is dead text, unless nothing is wired (a link-less sketch)
+    if any(n.id in reader.fanout for n in encoders):
+        encoders = [n for n in encoders if n.id in reader.fanout]
+    for node in encoders:
+        # negative prompts are left out: a "cartoon" intent must not match "no cartoon"
+        if not reader.is_negative(node.id):
+            prompts += reader.encoder_texts(node)
+    for node in flat.nodes.values():
         if "lora" in node.type.lower():  # pack loaders keep LoRAs in JS widgets
             loras += [by_stem.get(n.lower(), n) for n in _pack_lora_names(node.widgets_values)]
         if object_info.get(node.type) is None:
@@ -1272,10 +1395,6 @@ def _profile_workflow(
             wv, hv = named.get("width"), named.get("height")
             if isinstance(wv, (int, float)) and isinstance(hv, (int, float)):
                 resolutions.append(f"{int(wv)}x{int(hv)}")
-        if "encode" in t and "vae" not in t:
-            txt = named.get("text") or named.get("prompt")
-            if isinstance(txt, str) and txt.strip():
-                prompts.append(txt.strip())
 
     features: list[str] = []
     for tag, markers in _FEATURE_MARKERS:

@@ -18,6 +18,16 @@
   `text_encoder*` widgets, CLIP vision loaders excluded, returned as
   `text_encoders`), LoRAs in LoRA Manager and rgthree Power Lora Loader nodes,
   and prompts in a `prompt` widget (Qwen, Krea2 and other encoders).
+- `find_workflow` reads a prompt that reaches its encoder over a link: it
+  walks text inputs upstream (concat, regex, reroutes, KJNodes Get/Set
+  pairs), prefers a Show Text node's displayed text (an LLM's generated
+  prompt over its instruction), and takes a source's longest prose. It also
+  profiles subgraph contents (prompts and models) through the expanded
+  graph. On a 306-workflow library, prompts were found for 257, up from 145.
+- `find_workflow` leaves out negative prompts (followed through conditioning
+  pass-throughs, NAG inputs included), muted or bypassed encoders, and
+  unwired ones, so an intent never matches a "no cartoon" negative and the
+  `prompt_hint` is a positive prompt.
 - A LoRA Manager LoRA name (stored without extension) is shown as the
   installed file when the instance has one with that name.
 - The `video` feature tag covers Wan, LTX-V, Hunyuan Video and core video
