@@ -1157,7 +1157,9 @@ _FEATURE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("upscale", ("upscale",)),
     ("inpaint", ("inpaint",)),
     ("flux-guidance", ("fluxguidance",)),
-    ("video", ("vhs_", "animatediff", "svd_", "wanvideo")),
+    # not bare "video": SeedVR2VideoUpscaler is a common image upscaler
+    ("video", ("vhs_", "animatediff", "svd_", "wanvideo", "hunyuanvideo", "ltxv", "tovideo",
+               "latentvideo", "savevideo", "createvideo", "videocombine")),
 )
 
 # intent words -> a feature the workflow actually has, so "fix the face" matches a
@@ -1238,9 +1240,14 @@ def _profile_workflow(
     loras: list[str] = []
     resolutions: list[str] = []
     prompts: list[str] = []
+    # LoRA Manager names carry no extension: show the installed file when one matches
+    installed = combo_choices(
+        ((object_info.get("LoraLoader") or {}).get("input") or {}).get("required", {}).get("lora_name")
+    ) or []
+    by_stem = {_basename(f).rsplit(".", 1)[0].lower(): _basename(f) for f in installed if isinstance(f, str)}
     for node in wf.nodes.values():
         if "lora" in node.type.lower():  # pack loaders keep LoRAs in JS widgets
-            loras += _pack_lora_names(node.widgets_values)
+            loras += [by_stem.get(n.lower(), n) for n in _pack_lora_names(node.widgets_values)]
         if object_info.get(node.type) is None:
             continue  # unknown/custom node: features still counted via class_type
         try:
@@ -1254,7 +1261,11 @@ def _profile_workflow(
                 loras.append(_basename(val))
             elif key in _BASE_MODEL_WIDGETS:
                 base_models.append(_basename(val))
-            elif key.startswith("clip_name") and val.lower().endswith(_MODEL_EXTS):
+            elif (
+                key.startswith(("clip_name", "text_encoder"))
+                and "vision" not in node.type.lower()
+                and val.lower().endswith(_MODEL_EXTS)
+            ):
                 text_encoders.append(_basename(val))
         t = node.type.lower()
         if "empty" in t and "latent" in t:  # the resolution knob

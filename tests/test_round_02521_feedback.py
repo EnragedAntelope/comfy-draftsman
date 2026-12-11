@@ -77,3 +77,24 @@ def test_find_indexes_pack_loras_and_prompt_widgets():
     p = server._profile_workflow("wf", data, oi, Path("."))
     assert p["loras"] == ["fk9_style_v1", "nice.safetensors"]
     assert p["prompts"] == ["a castle at dusk"]
+    # an installed LoRA Manager name resolves to its real file
+    oi["LoraLoader"] = {"input": {"required": {"lora_name": [["chars\\FK9_Style_v1.safetensors"]]}}, "output": []}
+    p = server._profile_workflow("wf", data, oi, Path("."))
+    assert p["loras"] == ["FK9_Style_v1.safetensors", "nice.safetensors"]
+
+
+def test_find_text_encoder_keys_and_video_markers():
+    oi = OI | {
+        "LTXAVTextEncoderLoader": {"input": {"required": {"text_encoder": [["gemma3.safetensors"]]}}, "output": []},
+        "CLIPVisionLoader": {"input": {"required": {"clip_name": [["siglip.safetensors"]]}}, "output": []},
+    }
+    nodes = [("LTXAVTextEncoderLoader", ["gemma3.safetensors"]), ("CLIPVisionLoader", ["siglip.safetensors"]),
+             ("EmptyLTXVLatentVideo", [])]
+    data = {"nodes": [{"id": i, "type": t, "widgets_values": v} for i, (t, v) in enumerate(nodes, 1)],
+            "links": [], "version": 0.4}
+    p = server._profile_workflow("wf", data, oi, Path("."))
+    assert p["text_encoders"] == ["gemma3.safetensors"]
+    assert "video" in p["features"]
+    for cls in ("WanImageToVideo", "EmptyHunyuanLatentVideo", "SaveVideo"):
+        assert "video" in _profile([(cls, [])])["features"], cls
+    assert "video" not in _profile([("SeedVR2VideoUpscaler", [])])["features"]

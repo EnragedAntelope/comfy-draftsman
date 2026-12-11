@@ -14,9 +14,15 @@
 
 ### Added
 
-- `find_workflow` indexes text encoder files (`clip_name*`, returned as
+- `find_workflow` indexes text encoder files (`clip_name*` and
+  `text_encoder*` widgets, CLIP vision loaders excluded, returned as
   `text_encoders`), LoRAs in LoRA Manager and rgthree Power Lora Loader nodes,
   and prompts in a `prompt` widget (Qwen, Krea2 and other encoders).
+- A LoRA Manager LoRA name (stored without extension) is shown as the
+  installed file when the instance has one with that name.
+- The `video` feature tag covers Wan, LTX-V, Hunyuan Video and core video
+  nodes (`...ToVideo`, latent-video, SaveVideo, CreateVideo). A bare "video"
+  match is avoided because SeedVR2VideoUpscaler is a common image upscaler.
 
 ## 0.25.20 - stall and fast-path feedback
 
