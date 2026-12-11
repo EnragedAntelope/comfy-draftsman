@@ -47,6 +47,7 @@ from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
+from .graph.subgraph import flatten
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
@@ -56,9 +57,11 @@ from .graph.validate import (
     widget_type_problem,
 )
 from .graph.widgets import (
+    CONTROL_SUFFIX,
     LM_JS_INPUTS,
     SYNTHETIC_SUFFIXES,
     _iter_schema_inputs,
+    alias_control,
     all_slot_names,
     combo_choices,
     positional_mapping_plausible,
@@ -391,15 +394,6 @@ def _find_group(wf: Workflow, group_id: int):
     # ValueError, not KeyError: the batch's KeyError handler says "unknown
     # node id", which would misname a missing GROUP id
     raise ValueError(f"no group #{group_id}; available: {[g.id for g in wf.groups]}")
-
-
-def _alias_control(widgets: dict[str, Any], slots: list[str]) -> dict[str, Any]:
-    """Accept the bare PrimitiveNode name 'control_after_generate' for a node
-    with exactly one seed control slot, as set_widget already does."""
-    controls = [s for s in slots if s.endswith("__control_after_generate")]
-    if "control_after_generate" not in widgets or len(controls) != 1:
-        return widgets
-    return {controls[0] if k == "control_after_generate" else k: v for k, v in widgets.items()}
 
 
 def _clip(v: Any) -> Any:
@@ -1144,7 +1138,7 @@ async def list_workflows(search: str = "") -> dict[str, Any]:
 # loads the one the agent picks.
 
 _FIND_CONCURRENCY = 8      # parallel userdata GETs; a big library shouldn't serialize
-_FIND_SCAN_CAP = 400       # hard ceiling on files profiled per call
+_FIND_SCAN_CAP = 1000      # newest files profiled per call; cached ones cost no read
 _FIND_PROMPT_HINT = 100    # chars of a positive prompt echoed back for context
 
 # A base-model value is identified by its widget NAME (positional widgets are
@@ -1164,7 +1158,9 @@ _FEATURE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("upscale", ("upscale",)),
     ("inpaint", ("inpaint",)),
     ("flux-guidance", ("fluxguidance",)),
-    ("video", ("vhs_", "animatediff", "svd_", "wanvideo")),
+    # not bare "video": SeedVR2VideoUpscaler is a common image upscaler
+    ("video", ("vhs_", "animatediff", "svd_", "wanvideo", "hunyuanvideo", "ltxv", "tovideo",
+               "latentvideo", "savevideo", "createvideo", "videocombine")),
 )
 
 # intent words -> a feature the workflow actually has, so "fix the face" matches a
@@ -1183,7 +1179,8 @@ _FIND_STOPWORDS = frozenset(
     {
         "make", "create", "generate", "render", "want", "need", "using", "use",
         "with", "and", "the", "for", "that", "this", "some", "image", "images",
-        "picture", "workflow", "please", "give", "get", "one",
+        "picture", "workflow", "workflows", "please", "give", "get", "one",
+        "to", "of", "in", "on", "at", "by", "an", "or", "my", "from", "into",
     }
 )
 
@@ -1199,6 +1196,128 @@ def _dedupe(items: list[str]) -> list[str]:
         if it:
             seen.setdefault(it, None)
     return list(seen)
+
+
+_LORA_TAG_RE = re.compile(r"<lora:([^:>]+)")
+
+
+def _pack_lora_names(value: Any) -> list[str]:
+    """LoRA names in a pack loader's raw widgets: rgthree {'lora': path} rows and
+    LoRA Manager '<lora:name:1>' text (its list rows repeat the same names)."""
+    if isinstance(value, str):
+        return _LORA_TAG_RE.findall(value)
+    if isinstance(value, dict):
+        lora = value.get("lora")
+        return [_basename(lora)] if isinstance(lora, str) and lora else []
+    if isinstance(value, list):
+        return [name for item in value for name in _pack_lora_names(item)]
+    return []
+
+
+_LORA_STEMS: list[Any] = [None, {}]  # [the lora_name spec it was built from, stem -> file]
+
+
+def _lora_stems(object_info: dict[str, Any]) -> dict[str, str]:
+    """Installed LoRA file by lowercased stem, so a LoRA Manager name (stored
+    without extension) shows as its real file. Built once per object_info."""
+    spec = ((object_info.get("LoraLoader") or {}).get("input") or {}).get("required", {}).get("lora_name")
+    if _LORA_STEMS[0] is not spec:  # identity: the cached spec is kept alive here, so no id reuse
+        files = [f for f in combo_choices(spec) or [] if isinstance(f, str)]
+        _LORA_STEMS[:] = [spec, {_basename(f).rsplit(".", 1)[0].lower(): _basename(f) for f in files}]
+    return _LORA_STEMS[1]
+
+
+_TEXT_WALK_CAP = 40  # nodes visited per encoder; a prompt chain is rarely a dozen deep
+
+
+def _prose(value: Any) -> list[str]:
+    """Strings in a widgets_values tree that read as text (contain a space), so a
+    file name, combo value or regex pattern is not taken for a prompt."""
+    if isinstance(value, str):
+        return [value.strip()] if " " in value.strip() else []
+    if isinstance(value, list):
+        return [s for item in value for s in _prose(item)]
+    return []
+
+
+def _is_negative_input(name: str) -> bool:
+    """'negative', 'negative_prompt', NAG's 'nag_cond_video' and the like."""
+    name = name.lower()
+    return "negative" in name or name.startswith("nag")
+
+
+class _PromptReader:
+    """Reads the prompt text behind each conditioning node of one workflow.
+    Text reaches an encoder through links, so it walks them upstream: a Show
+    Text node's displayed (last generated) text wins, then the texts a node's
+    own text inputs lead to (concat, regex), then a source's longest prose."""
+
+    def __init__(self, wf: Workflow, object_info: dict[str, Any]) -> None:
+        self.wf, self.object_info = wf, object_info
+        self.fanout: dict[int, list[tuple[Any, str]]] = {}  # origin id -> (target node, input name)
+        for ln in wf.links.values():
+            target = wf.nodes.get(ln.target_id)
+            if target is not None and ln.target_slot < len(target.inputs):
+                self.fanout.setdefault(ln.origin_id, []).append((target, target.inputs[ln.target_slot].name))
+
+    def is_negative(self, node_id: int) -> bool:
+        """Reaches a 'negative' input and no 'positive' one, following conditioning
+        pass-throughs (ReferenceLatent, FluxGuidance) on the way; a NAG or
+        zero-out branch beside the sampler does not decide it."""
+        names: set[str] = set()
+        todo, seen = [node_id], {node_id}
+        while todo and len(seen) < _TEXT_WALK_CAP:
+            for target, name in self.fanout.get(todo.pop(), []):
+                if name == "positive" or _is_negative_input(name):
+                    names.add("positive" if name == "positive" else "negative")
+                elif target.id not in seen and any(str(o.type).upper() == "CONDITIONING" for o in target.outputs):
+                    seen.add(target.id)
+                    todo.append(target.id)
+        return "negative" in names and "positive" not in names
+
+    def encoder_texts(self, node: Any) -> list[str]:
+        """Its own unlinked text or prompt widget, else what its text inputs lead to."""
+        if node.type in self.object_info:
+            with contextlib.suppress(Exception):
+                named = widgets_to_named(node.type, node.widgets_values, self.object_info)
+                for key in ("text", "prompt"):
+                    slot, val = node.input_by_name(key), named.get(key)
+                    if isinstance(val, str) and val.strip() and (slot is None or slot.link is None):
+                        return [val.strip()]
+        seen = {node.id}
+        return [t for src in self._sources(node) for t in self._upstream(src, seen)]
+
+    def _sources(self, node: Any) -> list[int]:
+        """Origin ids of a node's linked text inputs; a KJNodes GetNode stands for
+        the SetNode of the same name, which links by name, not by wire."""
+        links = self.wf.links
+        if node.type == "GetNode" and node.widgets_values:
+            key = node.widgets_values[0]
+            setters = [n for n in self.wf.nodes.values() if n.type == "SetNode" and n.widgets_values[:1] == [key]]
+            return [links[i.link].origin_id for n in setters for i in n.inputs if i.link in links]
+        return [
+            links[i.link].origin_id
+            for i in node.inputs
+            if i.link in links
+            and (str(i.type).upper() in ("STRING", "*") or i.name in ("text", "prompt"))
+            and not _is_negative_input(i.name)
+        ]
+
+    def _upstream(self, node_id: int, seen: set[int]) -> list[str]:
+        node = self.wf.nodes.get(node_id)
+        if node is None or node_id in seen or len(seen) >= _TEXT_WALK_CAP:
+            return []
+        seen.add(node_id)
+        strings = _prose(node.widgets_values)
+        if is_text_display(node.type):
+            return [max(strings, key=len)] if strings else []
+        # a Show Text off this node holds what it produced (an LLM's prompt, a
+        # concat's joined text) - better than its instruction or its parts
+        shown = [s for t, _ in self.fanout.get(node_id, []) if is_text_display(t.type) for s in _prose(t.widgets_values)]
+        if shown:
+            return [max(shown, key=len)]
+        found = [t for src in self._sources(node) for t in self._upstream(src, seen)]
+        return found or ([max(strings, key=len)] if strings else [])
 
 
 def _intent_tokens(text: str) -> set[str]:
@@ -1224,10 +1343,34 @@ def _profile_workflow(
     lowered = [c.lower() for c in class_types if c]
 
     base_models: list[str] = []
+    text_encoders: list[str] = []
     loras: list[str] = []
     resolutions: list[str] = []
     prompts: list[str] = []
-    for node in wf.nodes.values():
+    by_stem = _lora_stems(object_info)
+    flat = wf
+    if wf.subgraph_defs():  # read loaders and prompts inside subgraphs too
+        with contextlib.suppress(Exception):
+            flat = flatten(wf, object_info)[0]
+    reader = _PromptReader(flat, object_info)
+    encoders = [
+        n for n in flat.nodes.values()
+        if n.mode == 0  # a muted or bypassed encoder's text is not used
+        and any(
+            str(o).upper() == "CONDITIONING"
+            for o in [o.type for o in n.outputs] or (object_info.get(n.type) or {}).get("output") or []
+        )
+    ]
+    # an unwired encoder is dead text, unless nothing is wired (a link-less sketch)
+    if any(n.id in reader.fanout for n in encoders):
+        encoders = [n for n in encoders if n.id in reader.fanout]
+    for node in encoders:
+        # negative prompts are left out: a "cartoon" intent must not match "no cartoon"
+        if not reader.is_negative(node.id):
+            prompts += reader.encoder_texts(node)
+    for node in flat.nodes.values():
+        if "lora" in node.type.lower():  # pack loaders keep LoRAs in JS widgets
+            loras += [by_stem.get(n.lower(), n) for n in _pack_lora_names(node.widgets_values)]
         if object_info.get(node.type) is None:
             continue  # unknown/custom node: features still counted via class_type
         try:
@@ -1241,15 +1384,17 @@ def _profile_workflow(
                 loras.append(_basename(val))
             elif key in _BASE_MODEL_WIDGETS:
                 base_models.append(_basename(val))
+            elif (
+                key.startswith(("clip_name", "text_encoder"))
+                and "vision" not in node.type.lower()
+                and val.lower().endswith(_MODEL_EXTS)
+            ):
+                text_encoders.append(_basename(val))
         t = node.type.lower()
         if "empty" in t and "latent" in t:  # the resolution knob
             wv, hv = named.get("width"), named.get("height")
             if isinstance(wv, (int, float)) and isinstance(hv, (int, float)):
                 resolutions.append(f"{int(wv)}x{int(hv)}")
-        if "textencode" in t:
-            txt = named.get("text")
-            if isinstance(txt, str) and txt.strip():
-                prompts.append(txt.strip())
 
     features: list[str] = []
     for tag, markers in _FEATURE_MARKERS:
@@ -1267,6 +1412,7 @@ def _profile_workflow(
         "name": name,
         "family": family,
         "base_models": _dedupe(base_models),
+        "text_encoders": _dedupe(text_encoders),
         "loras": _dedupe(loras),
         "resolutions": _dedupe(resolutions),
         "features": features,
@@ -1275,22 +1421,32 @@ def _profile_workflow(
     }
 
 
-def _profile_haystack(p: dict[str, Any]) -> str:
-    parts = [p["name"], p.get("family") or ""]
-    parts += p["base_models"] + p["loras"] + p["resolutions"] + p["features"] + p["prompts"]
-    return " ".join(parts).lower()
+def _profile_fields(p: dict[str, Any]) -> list[tuple[int, str]]:
+    """(weight, lowercased text) per profile tier: what the workflow IS (name,
+    family, base model) outweighs what it uses (encoder, LoRAs, tags), which
+    outweighs what its prompt happens to say - a 'portrait' in some prompt must
+    not tie a Krea2 intent with a Krea2 workflow."""
+    tiers = (
+        (3, [p["name"], p.get("family") or ""] + p["base_models"]),
+        (2, p.get("text_encoders", []) + p["loras"] + p["resolutions"] + p["features"]),
+        (1, p["prompts"]),
+    )
+    return [(w, " ".join(parts).lower()) for w, parts in tiers]
 
 
 def _score_profile(p: dict[str, Any], tokens: set[str]) -> tuple[int, list[str]]:
-    """Heuristic relevance of a profile to the intent tokens: +1 per intent token
-    that appears anywhere in the profile, +2 when an intent word maps (via
-    synonyms) to a feature the workflow actually has. Returns (score, why)."""
-    haystack = _profile_haystack(p)
+    """Heuristic relevance of a profile to the intent tokens: each intent token
+    scores the weight of the best tier it appears in (3 name/family/base model,
+    2 encoder/LoRA/tags, 1 prompt), +2 when an intent word maps (via synonyms)
+    to a feature the workflow actually has. Returns (score, why)."""
+    fields = [(w, text, set(re.split(r"[^a-z0-9]+", text))) for w, text in _profile_fields(p)]
     matched: set[str] = set()
     score = 0
     for tok in tokens:
-        if tok in haystack:
-            score += 1
+        # a short token ('to', '2x') must be a whole word, or it hits inside 'photo'
+        hits = [w for w, text, words in fields if tok in words or (len(tok) >= 3 and tok in text)]
+        if hits:
+            score += max(hits)
             matched.add(tok)
     for tag in p["features"]:
         syns = _INTENT_SYNONYMS.get(tag)
@@ -1308,6 +1464,8 @@ def _present_match(p: dict[str, Any], score: int, matched: list[str]) -> dict[st
         out["family"] = p["family"]
     if p["base_models"]:
         out["base_models"] = p["base_models"]
+    if p.get("text_encoders"):
+        out["text_encoders"] = p["text_encoders"]
     if p["loras"]:
         out["loras"] = p["loras"]
     if p["resolutions"]:
@@ -1323,6 +1481,49 @@ def _present_match(p: dict[str, Any], score: int, matched: list[str]) -> dict[st
     return out
 
 
+# path -> (modified, size, profile). A profile reads widgets through object_info,
+# so the cache holds only for the object_info object it was built with.
+_PROFILE_CACHE: dict[str, Any] = {"object_info": None, "profiles": {}}
+
+
+async def _cached_profiles(
+    entries: list[dict[str, Any]], object_info: dict[str, Any], learned: Path
+) -> list[dict[str, Any]]:
+    """Profiles for the listed workflow files, fetching only those new or changed
+    since the last call (a repeat find_workflow costs no file reads). A file
+    with no modified time (older ComfyUI) is never cached. Unreadable or
+    malformed files are left out."""
+    if _PROFILE_CACHE["object_info"] is not object_info:
+        _PROFILE_CACHE.update(object_info=object_info, profiles={})
+    cache: dict[str, tuple[Any, Any, dict[str, Any]]] = _PROFILE_CACHE["profiles"]
+    sem = asyncio.Semaphore(_FIND_CONCURRENCY)
+
+    async def _one(entry: dict[str, Any]) -> dict[str, Any] | None:
+        path, stamp = entry["path"], (entry["modified"], entry["size"])
+        hit = cache.get(path)
+        if entry["modified"] and hit and hit[:2] == stamp:
+            return hit[2]
+        name = path[:-5] if path.endswith(".json") else path
+        async with sem:
+            try:
+                data = await _client().get_userdata_workflow(name)
+            except Exception:
+                return None  # unreachable/renamed/corrupt: skipped
+        try:
+            profile = _profile_workflow(name, data, object_info, learned) if isinstance(data, dict) else None
+        except Exception:
+            profile = None
+        if profile is not None and entry["modified"]:
+            cache[path] = (*stamp, profile)
+        return profile
+
+    results = await asyncio.gather(*(_one(e) for e in entries))
+    listed = {e["path"] for e in entries}
+    for path in [p for p in cache if p not in listed]:  # deleted or renamed files
+        del cache[path]
+    return [p for p in results if p is not None]
+
+
 @mcp.tool(annotations=_READ_INSTANCE)
 async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
     """Find saved workflows that already DO what you're about to build (reuse beats
@@ -1334,8 +1535,8 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
     intent = (intent or "").strip()
     if not intent:
         return {"error": "describe what you want, e.g. 'flux portrait with a face detailer at 1024'"}
-    names = [n[:-5] if n.endswith(".json") else n for n in await _client().list_userdata_workflows()]
-    if not names:
+    entries = await _client().list_userdata_workflow_info()
+    if not entries:
         return {
             "intent": intent,
             "matches": [],
@@ -1344,31 +1545,15 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
         }
     object_info = await _object_info()
     learned = _config().learned_dir
-    scan = names[:_FIND_SCAN_CAP]
-
-    sem = asyncio.Semaphore(_FIND_CONCURRENCY)
-
-    async def _load(nm: str) -> tuple[str, Any]:
-        async with sem:
-            try:
-                return nm, await _client().get_userdata_workflow(nm)
-            except Exception:
-                return nm, None  # unreachable/renamed/corrupt: skipped below
-
-    loaded = await asyncio.gather(*(_load(n) for n in scan))
+    # newest first, so a library past the cap drops its oldest files, not z-names
+    entries.sort(key=lambda e: -e["modified"])
+    scan = entries[:_FIND_SCAN_CAP]
+    profiles = await _cached_profiles(scan, object_info, learned)
+    skipped = len(scan) - len(profiles)
 
     tokens = _intent_tokens(intent)
     ranked: list[tuple[int, dict[str, Any], list[str]]] = []
-    skipped = 0
-    for nm, data in loaded:
-        if not isinstance(data, dict):
-            skipped += 1
-            continue
-        try:
-            profile = _profile_workflow(nm, data, object_info, learned)
-        except Exception:
-            skipped += 1
-            continue
+    for profile in profiles:
         score, matched = _score_profile(profile, tokens)
         if score > 0:
             ranked.append((score, profile, matched))
@@ -1380,8 +1565,8 @@ async def find_workflow(intent: str, limit: int = 5) -> dict[str, Any]:
     result: dict[str, Any] = {"intent": intent, "scanned": len(scan) - skipped, "matches": matches}
     if skipped:
         result["skipped"] = skipped
-    if len(names) > len(scan):
-        result["note"] = f"profiled the first {len(scan)} of {len(names)} saved workflows"
+    if len(entries) > len(scan):
+        result["note"] = f"profiled the {len(scan)} most recently changed of {len(entries)} saved workflows"
     if matches:
         result["hint"] = "import_workflow(name=...) loads a match into the session - no pasting"
     else:
@@ -1491,6 +1676,11 @@ def _unknown_api_inputs(api: dict[str, Any], object_info: dict[str, Any]) -> lis
         spec = schema.get("input") or {}
         known = {k for part in ("required", "optional", "hidden") for k in spec.get(part) or {}}
         known |= {name for name, _ in LM_JS_INPUTS.get(class_type, [])}
+        # a seed's control_after_generate is a frontend widget import_workflow keeps
+        controls = [s for s in all_slot_names(class_type, object_info) if s.endswith(CONTROL_SUFFIX)]
+        known |= set(controls)
+        if len(controls) == 1:  # the bare name is ambiguous (and dropped) on two
+            known.add("control_after_generate")
         found += [
             f"{class_type} #{nid}: '{key}'"
             for key in entry.get("inputs") or {}
@@ -1956,7 +2146,7 @@ def _apply_ops(
                 # accept any widget that exists under some dynamic-combo
                 # selection; set_widget enforces option ordering at apply time
                 slots = all_slot_names(class_type, object_info)
-                widgets = _alias_control(widgets, slots)
+                widgets = alias_control(widgets, slots)
                 widgets = {n: listed_spelling(class_type, n, v, object_info) for n, v in widgets.items()}
                 if bad := sorted(set(widgets) - set(slots)):
                     raise ValueError(
@@ -2179,7 +2369,7 @@ def _apply_ops(
                 )
             else:
                 slots = all_slot_names(class_type, object_info)
-                widgets = _alias_control(widgets, slots)
+                widgets = alias_control(widgets, slots)
                 widgets = {n: listed_spelling(class_type, n, v, object_info) for n, v in widgets.items()}
                 if bad := sorted(set(widgets) - set(slots)):
                     raise ValueError(
@@ -4121,6 +4311,7 @@ async def record_learning(
         path = knowledge.save_learning(_config().learned_dir, family, updates, source)
     except ValueError as e:
         return {"saved": False, "error": str(e)}
+    _PROFILE_CACHE["object_info"] = None  # a new detect block can change find_workflow's families
     result: dict[str, Any] = {"saved": str(path), "updated": _leaf_keys(updates)[:20]}
     if replaced:
         result["replaced"] = replaced[:20]

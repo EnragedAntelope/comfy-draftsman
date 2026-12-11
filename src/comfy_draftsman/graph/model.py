@@ -501,6 +501,7 @@ class Workflow:
                     for k, v in entry.get("inputs", {}).items()
                     if not cls._is_api_connection(v, node_ids)
                 }
+                named = w.alias_control(named, w.all_slot_names(class_type, object_info))
                 if lm := w.lm_from_named(class_type, named, object_info):
                     node.properties[w.SAVED_WIDGET_NAMES_PROPERTY], node.widgets_values = lm
                 else:

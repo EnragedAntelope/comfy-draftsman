@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.25.21 - import control and find_workflow feedback
+
+### Fixed
+
+- `import_workflow` of an API prompt keeps a seed's `control_after_generate`
+  (bare or `<widget>__control_after_generate`) in the node's control slot. It
+  was silently replaced by `fixed` and listed in `unknown_inputs` as dropped.
+  A bare key on a node with two seed controls is still reported: it is
+  ambiguous.
+- `find_workflow` no longer matches a 1-2 letter intent word ("to") inside a
+  longer word ("photo"), and drops more filler words.
+- `find_workflow` ranking weights each intent word by where it hits: workflow
+  name, family or base model 3, text encoder, LoRA or feature tag 2, prompt
+  text 1. A common prompt word ("portrait") no longer ties a workflow of
+  another model with one that matches the requested model.
+- `find_workflow` profiles the most recently changed workflows first (it
+  took the first 400 in name order, so a library past that never saw its
+  newest files) and caches each profile by modified time and size: a repeat
+  search reads only changed files (about 30 s cold, 0.15 s warm on a
+  300-file library). The scan cap is now 1000; `record_learning` clears the
+  cache, since family guidance feeds the profile.
+- `list_workflows` and `find_workflow` skip non-JSON files in the workflows
+  folder (a `.md` notes file was listed and then fetched as `.md.json`).
+
+### Added
+
+- `find_workflow` indexes text encoder files (`clip_name*` and
+  `text_encoder*` widgets, CLIP vision loaders excluded, returned as
+  `text_encoders`), LoRAs in LoRA Manager and rgthree Power Lora Loader nodes,
+  and prompts in a `prompt` widget (Qwen, Krea2 and other encoders).
+- `find_workflow` reads a prompt that reaches its encoder over a link: it
+  walks text inputs upstream (concat, regex, reroutes, KJNodes Get/Set
+  pairs), prefers a Show Text node's displayed text (an LLM's generated
+  prompt over its instruction), and takes a source's longest prose. It also
+  profiles subgraph contents (prompts and models) through the expanded
+  graph. On a 306-workflow library, prompts were found for 257, up from 145.
+- `find_workflow` leaves out negative prompts (followed through conditioning
+  pass-throughs, NAG inputs included), muted or bypassed encoders, and
+  unwired ones, so an intent never matches a "no cartoon" negative and the
+  `prompt_hint` is a positive prompt.
+- A LoRA Manager LoRA name (stored without extension) is shown as the
+  installed file when the instance has one with that name.
+- The `video` feature tag covers Wan, LTX-V, Hunyuan Video and core video
+  nodes (`...ToVideo`, latent-video, SaveVideo, CreateVideo). A bare "video"
+  match is avoided because SeedVR2VideoUpscaler is a common image upscaler.
+
 ## 0.25.20 - stall and fast-path feedback
 
 ### Fixed

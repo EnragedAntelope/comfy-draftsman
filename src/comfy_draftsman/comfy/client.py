@@ -234,7 +234,27 @@ class ComfyClient:
         if response.status_code == 404:  # no workflows dir yet on a fresh instance
             return []
         response.raise_for_status()
-        return [p.replace("\\", "/") for p in response.json()]
+        # the frontend's browser lists .json only; a stray notes file is no workflow
+        return [p.replace("\\", "/") for p in response.json() if p.lower().endswith(".json")]
+
+    async def list_userdata_workflow_info(self) -> list[dict[str, Any]]:
+        """Like list_userdata_workflows, as {path, modified, size} (modified in ms
+        since the epoch; 0 when an older ComfyUI answers names only)."""
+        response = await self._send(
+            "GET",
+            "/api/userdata",
+            params={"dir": "workflows", "recurse": "true", "split": "false", "full_info": "true"},
+        )
+        if response.status_code == 404:
+            return []
+        response.raise_for_status()
+        entries: list[dict[str, Any]] = [
+            {"path": e.replace("\\", "/"), "modified": 0, "size": 0} if isinstance(e, str)
+            else {"path": str(e.get("path", "")).replace("\\", "/"),
+                  "modified": e.get("modified") or 0, "size": e.get("size") or 0}
+            for e in response.json()
+        ]
+        return [e for e in entries if e["path"].lower().endswith(".json")]
 
     async def get_userdata_workflow(self, name: str) -> dict[str, Any]:
         """Load one workflow browser file by name (with or without .json).

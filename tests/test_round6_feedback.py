@@ -30,7 +30,7 @@ def client(config):
 @respx.mock
 async def test_list_userdata_workflows(client):
     route = respx.get(f"{BASE}/api/userdata").mock(
-        return_value=httpx.Response(200, json=["menu.json", "sub\\old.json"])
+        return_value=httpx.Response(200, json=["menu.json", "sub\\old.json", "notes.md"])
     )
     names = await client.list_userdata_workflows()
     assert names == ["menu.json", "sub/old.json"]
