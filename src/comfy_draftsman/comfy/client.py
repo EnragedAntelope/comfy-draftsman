@@ -248,7 +248,7 @@ class ComfyClient:
         if response.status_code == 404:
             return []
         response.raise_for_status()
-        entries = [
+        entries: list[dict[str, Any]] = [
             {"path": e.replace("\\", "/"), "modified": 0, "size": 0} if isinstance(e, str)
             else {"path": str(e.get("path", "")).replace("\\", "/"),
                   "modified": e.get("modified") or 0, "size": e.get("size") or 0}
