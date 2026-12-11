@@ -788,6 +788,15 @@ def positional_mapping_plausible(
     return True
 
 
+def alias_control(widgets: dict[str, Any], slots: list[str]) -> dict[str, Any]:
+    """Accept the bare PrimitiveNode name 'control_after_generate' for a node
+    with exactly one seed control slot, as set_widget already does."""
+    controls = [s for s in slots if s.endswith(CONTROL_SUFFIX)]
+    if "control_after_generate" not in widgets or len(controls) != 1:
+        return widgets
+    return {controls[0] if k == "control_after_generate" else k: v for k, v in widgets.items()}
+
+
 def all_slot_names(class_type: str, object_info: dict[str, Any]) -> list[str]:
     """Union of every widget slot across all dynamic-combo selections - for
     lenient name pre-checks, since a sub-widget may belong to an option that is

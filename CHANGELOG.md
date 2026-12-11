@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.25.21 - import control and find_workflow feedback
+
+### Fixed
+
+- `import_workflow` of an API prompt keeps a seed's `control_after_generate`
+  (bare or `<widget>__control_after_generate`) in the node's control slot. It
+  was silently replaced by `fixed` and listed in `unknown_inputs` as dropped.
+  A bare key on a node with two seed controls is still reported: it is
+  ambiguous.
+- `find_workflow` no longer matches a 1-2 letter intent word ("to") inside a
+  longer word ("photo"), and drops more filler words.
+
+### Added
+
+- `find_workflow` indexes text encoder files (`clip_name*`, returned as
+  `text_encoders`), LoRAs in LoRA Manager and rgthree Power Lora Loader nodes,
+  and prompts in a `prompt` widget (Qwen, Krea2 and other encoders).
+
 ## 0.25.20 - stall and fast-path feedback
 
 ### Fixed

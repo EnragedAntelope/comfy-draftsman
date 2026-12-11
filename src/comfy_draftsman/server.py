@@ -56,9 +56,11 @@ from .graph.validate import (
     widget_type_problem,
 )
 from .graph.widgets import (
+    CONTROL_SUFFIX,
     LM_JS_INPUTS,
     SYNTHETIC_SUFFIXES,
     _iter_schema_inputs,
+    alias_control,
     all_slot_names,
     combo_choices,
     positional_mapping_plausible,
@@ -391,15 +393,6 @@ def _find_group(wf: Workflow, group_id: int):
     # ValueError, not KeyError: the batch's KeyError handler says "unknown
     # node id", which would misname a missing GROUP id
     raise ValueError(f"no group #{group_id}; available: {[g.id for g in wf.groups]}")
-
-
-def _alias_control(widgets: dict[str, Any], slots: list[str]) -> dict[str, Any]:
-    """Accept the bare PrimitiveNode name 'control_after_generate' for a node
-    with exactly one seed control slot, as set_widget already does."""
-    controls = [s for s in slots if s.endswith("__control_after_generate")]
-    if "control_after_generate" not in widgets or len(controls) != 1:
-        return widgets
-    return {controls[0] if k == "control_after_generate" else k: v for k, v in widgets.items()}
 
 
 def _clip(v: Any) -> Any:
@@ -1183,7 +1176,8 @@ _FIND_STOPWORDS = frozenset(
     {
         "make", "create", "generate", "render", "want", "need", "using", "use",
         "with", "and", "the", "for", "that", "this", "some", "image", "images",
-        "picture", "workflow", "please", "give", "get", "one",
+        "picture", "workflow", "workflows", "please", "give", "get", "one",
+        "to", "of", "in", "on", "at", "by", "an", "or", "my", "from", "into",
     }
 )
 
@@ -1199,6 +1193,22 @@ def _dedupe(items: list[str]) -> list[str]:
         if it:
             seen.setdefault(it, None)
     return list(seen)
+
+
+_LORA_TAG_RE = re.compile(r"<lora:([^:>]+)")
+
+
+def _pack_lora_names(value: Any) -> list[str]:
+    """LoRA names in a pack loader's raw widgets: rgthree {'lora': path} rows and
+    LoRA Manager '<lora:name:1>' text (its list rows repeat the same names)."""
+    if isinstance(value, str):
+        return _LORA_TAG_RE.findall(value)
+    if isinstance(value, dict):
+        lora = value.get("lora")
+        return [_basename(lora)] if isinstance(lora, str) and lora else []
+    if isinstance(value, list):
+        return [name for item in value for name in _pack_lora_names(item)]
+    return []
 
 
 def _intent_tokens(text: str) -> set[str]:
@@ -1224,10 +1234,13 @@ def _profile_workflow(
     lowered = [c.lower() for c in class_types if c]
 
     base_models: list[str] = []
+    text_encoders: list[str] = []
     loras: list[str] = []
     resolutions: list[str] = []
     prompts: list[str] = []
     for node in wf.nodes.values():
+        if "lora" in node.type.lower():  # pack loaders keep LoRAs in JS widgets
+            loras += _pack_lora_names(node.widgets_values)
         if object_info.get(node.type) is None:
             continue  # unknown/custom node: features still counted via class_type
         try:
@@ -1241,13 +1254,15 @@ def _profile_workflow(
                 loras.append(_basename(val))
             elif key in _BASE_MODEL_WIDGETS:
                 base_models.append(_basename(val))
+            elif key.startswith("clip_name") and val.lower().endswith(_MODEL_EXTS):
+                text_encoders.append(_basename(val))
         t = node.type.lower()
         if "empty" in t and "latent" in t:  # the resolution knob
             wv, hv = named.get("width"), named.get("height")
             if isinstance(wv, (int, float)) and isinstance(hv, (int, float)):
                 resolutions.append(f"{int(wv)}x{int(hv)}")
-        if "textencode" in t:
-            txt = named.get("text")
+        if "encode" in t and "vae" not in t:
+            txt = named.get("text") or named.get("prompt")
             if isinstance(txt, str) and txt.strip():
                 prompts.append(txt.strip())
 
@@ -1267,6 +1282,7 @@ def _profile_workflow(
         "name": name,
         "family": family,
         "base_models": _dedupe(base_models),
+        "text_encoders": _dedupe(text_encoders),
         "loras": _dedupe(loras),
         "resolutions": _dedupe(resolutions),
         "features": features,
@@ -1277,7 +1293,8 @@ def _profile_workflow(
 
 def _profile_haystack(p: dict[str, Any]) -> str:
     parts = [p["name"], p.get("family") or ""]
-    parts += p["base_models"] + p["loras"] + p["resolutions"] + p["features"] + p["prompts"]
+    parts += p["base_models"] + p.get("text_encoders", []) + p["loras"]
+    parts += p["resolutions"] + p["features"] + p["prompts"]
     return " ".join(parts).lower()
 
 
@@ -1286,10 +1303,12 @@ def _score_profile(p: dict[str, Any], tokens: set[str]) -> tuple[int, list[str]]
     that appears anywhere in the profile, +2 when an intent word maps (via
     synonyms) to a feature the workflow actually has. Returns (score, why)."""
     haystack = _profile_haystack(p)
+    words = set(re.split(r"[^a-z0-9]+", haystack))
     matched: set[str] = set()
     score = 0
     for tok in tokens:
-        if tok in haystack:
+        # a short token ('to', '2x') must be a whole word, or it hits inside 'photo'
+        if tok in words or (len(tok) >= 3 and tok in haystack):
             score += 1
             matched.add(tok)
     for tag in p["features"]:
@@ -1308,6 +1327,8 @@ def _present_match(p: dict[str, Any], score: int, matched: list[str]) -> dict[st
         out["family"] = p["family"]
     if p["base_models"]:
         out["base_models"] = p["base_models"]
+    if p.get("text_encoders"):
+        out["text_encoders"] = p["text_encoders"]
     if p["loras"]:
         out["loras"] = p["loras"]
     if p["resolutions"]:
@@ -1491,6 +1512,11 @@ def _unknown_api_inputs(api: dict[str, Any], object_info: dict[str, Any]) -> lis
         spec = schema.get("input") or {}
         known = {k for part in ("required", "optional", "hidden") for k in spec.get(part) or {}}
         known |= {name for name, _ in LM_JS_INPUTS.get(class_type, [])}
+        # a seed's control_after_generate is a frontend widget import_workflow keeps
+        controls = [s for s in all_slot_names(class_type, object_info) if s.endswith(CONTROL_SUFFIX)]
+        known |= set(controls)
+        if len(controls) == 1:  # the bare name is ambiguous (and dropped) on two
+            known.add("control_after_generate")
         found += [
             f"{class_type} #{nid}: '{key}'"
             for key in entry.get("inputs") or {}
@@ -1956,7 +1982,7 @@ def _apply_ops(
                 # accept any widget that exists under some dynamic-combo
                 # selection; set_widget enforces option ordering at apply time
                 slots = all_slot_names(class_type, object_info)
-                widgets = _alias_control(widgets, slots)
+                widgets = alias_control(widgets, slots)
                 widgets = {n: listed_spelling(class_type, n, v, object_info) for n, v in widgets.items()}
                 if bad := sorted(set(widgets) - set(slots)):
                     raise ValueError(
@@ -2179,7 +2205,7 @@ def _apply_ops(
                 )
             else:
                 slots = all_slot_names(class_type, object_info)
-                widgets = _alias_control(widgets, slots)
+                widgets = alias_control(widgets, slots)
                 widgets = {n: listed_spelling(class_type, n, v, object_info) for n, v in widgets.items()}
                 if bad := sorted(set(widgets) - set(slots)):
                     raise ValueError(
