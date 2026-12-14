@@ -41,7 +41,7 @@ from .comfy.progress import ProgressTracker, execution_error
 from .comfy.registry import RegistryClient, RegistryUnavailableError
 from .config import Config, load_config
 from .graph.annotate import annotate
-from .graph.layout import is_text_display, nudge_overlaps
+from .graph.layout import fit_size, is_text_display, nudge_overlaps
 from .graph.lint import group_findings, lint, resolution_nodes
 from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
@@ -74,14 +74,17 @@ from .imaging import (
     BANDING_VISIBLE,
     CROP_MAX,
     INLINE_MAX,
+    STRIP_FRAMES,
     banding_score,
     contact_sheet,
     crop_guide,
     crop_tiles,
     downscale_image,
+    is_video,
     to_png,
+    video_strip,
 )
-from .outputs import prune_sweep_sheets, resolve_dest
+from .outputs import prune_sweep_sheets, resolve_dest, unfinished_download
 from .outputs import relocate_outputs as _relocate_outputs  # tests patch server._relocate_outputs
 from .session import Session
 
@@ -353,6 +356,37 @@ async def _object_info(refresh: bool = False) -> dict[str, Any]:
     return await _client().get_object_info(refresh=refresh)
 
 
+async def _object_info_for(class_types: Any) -> dict[str, Any]:
+    """object_info with these classes looked up live when the cache lacks them: a
+    pack installed since the cache was read (ComfyUI restarted) is otherwise "not
+    installed". One small request per unknown class, not a full re-read."""
+    info = await _object_info()
+    unknown = [
+        c for c in dict.fromkeys(class_types)
+        if isinstance(c, str) and c and c not in info and c not in VIRTUAL_TYPES and c not in NOTE_TYPES
+    ]
+    if unknown:
+        with contextlib.suppress(Exception):  # the caller reports what stays unknown
+            info = await _client().get_node_schemas(unknown[:_CLASS_LOOKUPS])
+    return info
+
+
+_CLASS_LOOKUPS = 20
+
+
+async def _download_hint(values: Any) -> str | None:
+    """For model files ComfyUI doesn't list: whether one looks mid-download."""
+    files = [v for v in values if isinstance(v, str) and _MODEL_FILE_RE.search(v)]
+    if not files:
+        return None
+    with contextlib.suppress(Exception):  # advisory; an old ComfyUI has no such route
+        roots = await _client().list_model_paths()
+        for value in files[:_CLASS_LOOKUPS]:
+            if hint := await asyncio.to_thread(unfinished_download, value, roots):
+                return f"{value}: {hint}"
+    return None
+
+
 async def _validated(wf: Workflow) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """validate() against the cached object_info, re-read only when that finds
     an error: combos list model files, so a stale cache can wrongly block a file
@@ -364,6 +398,9 @@ async def _validated(wf: Workflow) -> tuple[dict[str, Any], list[dict[str, Any]]
     if any(f["level"] == "error" for f in findings):
         object_info = await _object_info(refresh=True)
         findings = validate(wf, object_info)
+        for f in findings:
+            if f["code"] == "invalid-combo-value" and (hint := await _download_hint([f.get("value")])):
+                f["message"] += f". {hint}"
     return object_info, findings
 
 
@@ -798,6 +835,12 @@ async def search_nodes(
     """
     object_info = await _object_info()
     results = catalog_search(object_info, query, category=category or None, limit=limit)
+    if all("matched_choice" in r for r in results) and (
+        time.monotonic() - getattr(_client(), "object_info_at", float("-inf")) > _STALE_SEARCH_S
+    ):
+        # nothing by name: the pack may be newer than the cache (ComfyUI restarted)
+        object_info = await _object_info(refresh=True)
+        results = catalog_search(object_info, query, category=category or None, limit=limit)
     if detail:
         # A folded schema is ~300-700 tokens each, so detail=True at the default
         # limit of 25 was a multi-thousand-token response. Fold into the top hits
@@ -874,6 +917,8 @@ async def get_node_info(
         return results[class_type]
     return results
 
+
+_STALE_SEARCH_S = 60.0  # a missed search re-reads object_info at most this often
 
 _LORA_BASE_CACHE: dict[str, str | None] = {}
 _LORA_BASE_MAX = 12  # metadata lookups per validate; one HTTP call each
@@ -1634,7 +1679,8 @@ async def import_workflow(
         if "nodes" in data:
             wf = Workflow.from_ui(data)
         else:
-            wf = Workflow.from_api(data, await _object_info())
+            wf = Workflow.from_api(data, await _object_info_for(
+                n.get("class_type") for n in data.values() if isinstance(n, dict)))
     except (ValueError, KeyError, TypeError) as e:
         return {
             "error": f"could not parse this workflow: {e}",
@@ -1656,7 +1702,8 @@ async def import_workflow(
     # maps them silently wrong - say so now, not at the first failed run
     with contextlib.suppress(ComfyConnectionError):
         drift = [
-            f for f in validate(wf, await _object_info())
+            f for f in validate(wf, await _object_info_for(
+                n.type for n in wf.nodes.values() if n.type not in wf.subgraph_defs()))
             if f["code"] in ("widget-count-drift", "widget-type-mismatch", "widget-layout-unmapped")
             and f["level"] != "info"
         ]
@@ -2162,6 +2209,8 @@ def _apply_ops(
                                 f"{class_type}: {problem}"
                             )
             node = wf.add_node(class_type, object_info=object_info, title=op.get("title"))
+            if class_type in object_info:
+                node.size = fit_size(node, object_info)  # so hand placement sees the real box
             for name, value in widgets.items():
                 wf.set_widget(node.id, name, value, object_info)
             touched.add(node.id)
@@ -2510,9 +2559,9 @@ def _apply_ops(
 _MODEL_FILE_RE = re.compile(r"\.(safetensors|ckpt|sft|gguf|pt|pth|bin)$", re.IGNORECASE)
 
 
-def _names_unlisted_file(operations: Any, object_info: dict[str, Any]) -> bool:
-    """True when an op names a model file no cached combo lists. The cache is
-    per process, so a file downloaded mid-session is otherwise rejected."""
+def _unlisted_files(operations: Any, object_info: dict[str, Any]) -> set[str]:
+    """Model files the ops name that no cached combo lists. The cache is per
+    process, so a file downloaded mid-session is otherwise rejected."""
     values: list[Any] = []
     for op in operations if isinstance(operations, list) else []:
         if isinstance(op, dict):
@@ -2521,7 +2570,7 @@ def _names_unlisted_file(operations: Any, object_info: dict[str, Any]) -> bool:
                 values.extend(op["widgets"].values())
     wanted = {v for v in values if isinstance(v, str) and _MODEL_FILE_RE.search(v)}
     if not wanted:
-        return False
+        return wanted
     listed = {
         choice
         for schema in object_info.values()
@@ -2529,7 +2578,7 @@ def _names_unlisted_file(operations: Any, object_info: dict[str, Any]) -> bool:
         for choice in combo_choices(spec) or []
         if isinstance(choice, str)
     }
-    return not wanted <= listed
+    return wanted - listed
 
 
 @mcp.tool(annotations=_EDIT_LOCAL)
@@ -2569,8 +2618,10 @@ async def edit_workflow(
     Result is a delta; summary=true gives the full graph.
     """
     wf = _wf(workflow_id)
-    object_info = await _object_info()
-    if _names_unlisted_file(operations, object_info):
+    object_info = await _object_info_for(
+        op.get("class_type") for op in (operations if isinstance(operations, list) else []) if isinstance(op, dict)
+    )
+    if _unlisted_files(operations, object_info):
         object_info = await _object_info(refresh=True)  # a file downloaded since the cache was read
     applied: list[str] = []
     touched: set[int] = set()
@@ -2580,12 +2631,14 @@ async def edit_workflow(
         _apply_ops(copy.deepcopy(wf), operations, object_info, applied, touched)
     except (KeyError, ValueError) as e:
         unknown_id = isinstance(e, KeyError)
+        missing_file = None if unknown_id else await _download_hint(_unlisted_files(operations, object_info))
         return {
             "applied": [],
             "error": f"operation {len(applied)}: unknown node id {e}" if unknown_id else str(e),
             "note": "nothing was changed - fix that op and resend the whole batch"
             + (f" ({len(applied)} op(s) before it were fine)" if applied else ""),
             "hint": "inspect_workflow lists current node ids" if unknown_id
+            else missing_file if missing_file
             else "get_node_info gives slot/widget names; the op schemas are in this tool's description",
         }
     applied, touched = [], set()
@@ -2634,7 +2687,7 @@ async def organize_workflow(
     object_info = await _object_info()
     learned_dir = _config().learned_dir
     if layout == "nudge":
-        moved = nudge_overlaps(wf)
+        moved = nudge_overlaps(wf, object_info=object_info)
         _persist(workflow_id)
         left = [f for f in lint(wf, object_info, learned_dir=learned_dir) if f["code"] == "overlap"]
         return {
@@ -2772,8 +2825,8 @@ _QUEUE_BUSY_THRESHOLD = 2
 
 
 _SWEEP_MAX_RUNS = 24
-_SWEEP_TEXT_CHARS = 1200  # per text output per cell, as a plain run clips; repeats collapse
-_SWEEP_TEXT_BUDGET = 12_000  # whole sweep: past it each new text clips at 300
+_SWEEP_TEXT_CHARS = 1200  # a node's first text in a sweep, as a plain run clips
+_SWEEP_TEXT_LATER = 300  # its text in later cells; repeats collapse to "same as"
 _SWEEP_MAX_CROPS = 4
 _SWEEP_BUDGET_S = 3600.0  # ponytail: one fixed wall-clock cap for a whole sweep
 
@@ -3060,6 +3113,69 @@ def _label_filenames(api: dict[str, Any], tag: str, object_info: dict[str, Any])
     return done
 
 
+def _sweep_text(
+    data: dict[str, Any], tag: str, seen: dict[str, tuple[str, str]], shown_keys: set[tuple[str, str]]
+) -> tuple[dict[str, str], bool]:
+    """One cell's text outputs, and whether any was clipped. A text already shown
+    (whole, or inside a longer one: an LLM's log repeats its answer) names where;
+    a node's later, different texts are clipped harder than its first."""
+    out: dict[str, str] = {}
+    clipped = False
+    for nid, values in [(n, v) for n, v in data.items() if n != "note"][:4]:
+        parts: dict[str, Any] = {}
+        sames: list[str] = []
+        for key, value in (values if isinstance(values, dict) else {"text": values}).items():
+            raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+            text = " ".join(raw.split())
+            hit = next((w for t, w in seen.items() if text == t or (len(text) >= 80 and text in t)), None)
+            if hit:
+                where = [hit[0]] if hit[0] != tag else []
+                where += [f"#{hit[1]}"] if hit[1] != nid or not where else []
+                sames.append(f"same as {' '.join(where)}")
+                parts[key] = sames[-1]
+                continue
+            seen[text] = (tag, nid)
+            cap = _SWEEP_TEXT_LATER if (nid, key) in shown_keys else _SWEEP_TEXT_CHARS
+            shown_keys.add((nid, key))
+            if len(raw) > cap:
+                clipped = True
+                parts[key] = raw[:cap] + "..."
+            else:
+                parts[key] = value
+        if parts and len(sames) == len(parts) and len(set(sames)) == 1:
+            out[nid] = sames[0]
+        else:
+            out[nid] = json.dumps(parts, ensure_ascii=False)
+    return out, clipped
+
+
+def _extra_data(wf: Workflow) -> dict[str, Any]:
+    """What the browser sends beside the prompt: the workflow, which save nodes
+    embed (so the file drags back into ComfyUI) and some nodes read, and the key."""
+    extra: dict[str, Any] = {"extra_pnginfo": {"workflow": wf.to_ui()}}
+    if _config().comfy_api_key:
+        extra["api_key_comfy_org"] = _config().comfy_api_key
+    return extra
+
+
+def _with_seed(wf: Workflow, driven: set[str], seed: int, object_info: dict[str, Any]) -> Workflow:
+    """A copy whose widgets hold the seed _drive_seeds put in the API prompt, so a
+    cell's embedded workflow re-renders that cell."""
+    cell = copy.deepcopy(wf)
+    for hit in driven:
+        found = re.match(r"#(\d+)\.(\S+)", hit)
+        if not found or (node := cell.nodes.get(int(found[1]))) is None:
+            continue  # inside a subgraph: the embedded workflow keeps the saved seed
+        slot = node.input_by_name(found[2])
+        link = cell.links.get(slot.link) if slot is not None and slot.link is not None else None
+        source = cell.nodes.get(link.origin_id) if link else None
+        with contextlib.suppress(KeyError, ValueError):
+            if source is not None and source.type == PRIMITIVE_TYPE:
+                cell.set_widget(source.id, "value", seed, object_info)
+            cell.set_widget(node.id, found[2], seed, object_info)
+    return cell
+
+
 def _output_ref(item: dict[str, Any]) -> str:
     """'sub/file.png [output]' - the annotated form LoadImage takes as-is."""
     sub = f"{item['subfolder']}/" if item.get("subfolder") else ""
@@ -3102,9 +3218,11 @@ async def _run_sweep(
     grain = _family_grain(wf, object_info)
     base_ui = wf.to_ui()
     prepared: list[tuple[str, dict[str, Any] | None, str | None]] = []
+    trials: list[Workflow] = []  # one per prepared entry
     for i, variant in enumerate(variants):
         label = str(variant.get("label") or f"v{i + 1}")
         trial = Workflow.from_ui(json.loads(json.dumps(base_ui)))
+        trials.append(trial)
         try:
             _apply_ops(trial, variant.get("ops") or [], object_info, [], set())
             errors = [] if allow_invalid else [f for f in validate(trial, object_info) if f["level"] == "error"]
@@ -3149,12 +3267,11 @@ async def _run_sweep(
         except OSError as e:
             return {"status": "invalid", "error": f"cannot create {root}: {e}"}
         prune_sweep_sheets(root)
-    extra_data = {"api_key_comfy_org": _config().comfy_api_key} if _config().comfy_api_key else None
     frozen: str | None = None
     if freeze is not None:
         # render the frozen stage once, then feed every cell a LoadImage of it
         try:
-            frozen = await _freeze_stage(wf, freeze, object_info, prepared, timeout_seconds, extra_data, bool(front))
+            frozen = await _freeze_stage(wf, freeze, object_info, prepared, timeout_seconds, _extra_data(wf), bool(front))
         except (ValueError, ComfyValidationError) as e:
             return {"status": "invalid", "error": f"freeze: {str(e)[:300]}"}
     runs: list[dict[str, Any]] = []
@@ -3165,11 +3282,13 @@ async def _run_sweep(
     first_image: PILImage.Image | None = None
     history: list[tuple[dict[str, Any], set[str], bool]] = []  # (api, cached ids, shared queue) per run
     seeded: set[str] = set()  # node.widget a sweep seed reached in a node that runs
-    seen_text: dict[tuple[str, str], str] = {}  # (node id, text) -> first cell that produced it
+    seen_text: dict[str, tuple[str, str]] = {}  # text -> (cell, node id) that first showed it
+    shown_keys: set[tuple[str, str]] = set()  # (node id, output key) shown at full length
+    strips: list[list[tuple[PILImage.Image | None, str]]] = []  # one row per video
+    no_strip = False
     text_clipped = labelled = False
-    text_used = 0  # chars of sweep text shown so far: past the budget each text clips harder
     started = time.monotonic()
-    for label, api, problem in prepared:
+    for (label, api, problem), trial in zip(prepared, trials, strict=True):
         if api is None:
             runs.append({"label": label, "status": "invalid", "error": problem})
             grid.append([(None, f"{label}: invalid")])
@@ -3184,8 +3303,11 @@ async def _run_sweep(
                 row.append((None, f"{tag}: skipped"))
                 continue
             run_api = copy.deepcopy(api)
+            cell = trial
             if seed is not None:
-                seeded |= _drive_seeds(run_api, seed, _api_executed(run_api, object_info))
+                driven = _drive_seeds(run_api, seed, _api_executed(run_api, object_info))
+                seeded |= driven
+                cell = _with_seed(trial, driven, seed, object_info)
             labelled |= _label_filenames(run_api, tag, object_info)
             try:
                 queue = await _client().get_queue()
@@ -3196,7 +3318,7 @@ async def _run_sweep(
                 pass  # timing context only; never block the run on it
             try:
                 res = await _client().run_and_wait(
-                    run_api, timeout=timeout_seconds, extra_data=extra_data, front=bool(front)
+                    run_api, timeout=timeout_seconds, extra_data=_extra_data(cell), front=bool(front)
                 )
             except ComfyValidationError as e:
                 entry.update(status="rejected", error=str(e)[:200])
@@ -3210,21 +3332,9 @@ async def _run_sweep(
             if res.get("node_s"):
                 entry["node_s"] = dict(list(res["node_s"].items())[:3])
             if data := res.get("data_outputs"):
-                # generated text per cell (an LLM prompt, a Show Text): a repeat names
-                # the cell it matches; a long one is clipped (get_run_status full_output)
-                shown: dict[str, str] = {}
-                for nid, v in list(data.items())[:4]:
-                    s = json.dumps(v, ensure_ascii=False)
-                    if (nid, s) in seen_text:
-                        shown[nid] = f"same as {seen_text[nid, s]}"
-                        continue
-                    seen_text[nid, s] = tag
-                    cap = _SWEEP_TEXT_CHARS if text_used < _SWEEP_TEXT_BUDGET else 300
-                    if len(s) > cap:
-                        s, text_clipped = s[:cap] + "...", True
-                    text_used += len(s)
-                    shown[nid] = s
-                entry["data_outputs"] = shown
+                # generated text per cell (an LLM prompt, a Show Text)
+                entry["data_outputs"], clipped = _sweep_text(data, tag, seen_text, shown_keys)
+                text_clipped |= clipped
             if res["status"] == "success":
                 # only nodes that ran: a dead-end or unselected node is never cached
                 # either, so it read as re-run (ComfyUI's executing events say what ran)
@@ -3246,7 +3356,18 @@ async def _run_sweep(
             elif time.monotonic() - started > _SWEEP_BUDGET_S:
                 halt = "the sweep's time budget ran out"
             image = None
-            items = [o for o in res.get("outputs") or [] if o.get("kind") == "images"]
+            outputs = [o for o in res.get("outputs") or [] if o.get("filename")]
+            # SaveVideo reports its mp4 under "images" too
+            items = [o for o in outputs if o.get("kind") == "images" and not is_video(o["filename"])]
+            clip = next((o for o in outputs if is_video(o["filename"])), None)
+            if res["status"] == "success" and clip:
+                strip = None
+                with contextlib.suppress(Exception):
+                    strip = await asyncio.to_thread(
+                        video_strip, await _client().fetch_output(clip), clip["filename"])
+                no_strip |= strip is None
+                if strip is not None:
+                    strips.append([(strip, tag)])
             if res["status"] == "success" and items:
                 try:
                     image = PILImage.open(io.BytesIO(await _client().fetch_output(items[0])))
@@ -3295,8 +3416,8 @@ async def _run_sweep(
         )
     if text_clipped:
         out["text_hint"] = (
-            f"long text outputs are clipped ({_SWEEP_TEXT_CHARS} chars, 300 once the sweep's "
-            "text passes its budget); "
+            f"long text outputs are clipped ({_SWEEP_TEXT_CHARS} chars, {_SWEEP_TEXT_LATER} for a "
+            "node's later texts); "
             "get_run_status(prompt_id=<run's prompt_id>, full_output=<node id>) returns one whole"
         )
     if any(s >= _FIRST_RUN_S for r in runs for s in (r.get("node_s") or {}).values()):
@@ -3377,6 +3498,22 @@ async def _run_sweep(
         if return_preview:
             data, fmt, _, _ = downscale_image(to_png(sheet), INLINE_MAX)
             content.append(Image(data=data, format=fmt))
+    if strips:
+        strip_sheet = to_png(contact_sheet(strips, None))
+        spath = root / f"frames-{stamp}.png"
+        spath.write_bytes(strip_sheet)
+        out["frame_strips"] = str(spath)
+        out["frame_strips_note"] = (
+            f"one row per video, {STRIP_FRAMES} frames from start to end - judge a clip by "
+            "this, not by one still"
+        )
+        if return_preview:
+            data, fmt, _, _ = downscale_image(strip_sheet, INLINE_MAX)
+            content.append(Image(data=data, format=fmt))
+    if no_strip:
+        out["frame_strips_missing"] = (
+            "some videos have no frame strip: ffmpeg must be on the draftsman server's PATH and able to read them"
+        )
     if ref_cell and ref_cell[0] is not None and first_image is not None:
         # crop the reference at render scale so each box lands on the same spot
         # shortcut: a reference of another aspect ratio is stretched to the render's
@@ -3559,9 +3696,7 @@ async def run_workflow(
         api = wf.to_api(object_info)  # re-serialize with the rolled values
         # name each rolled value: a model dropdown left on "increment" changes what runs
         warn = {**warn, "rolled": rolled[:12]}
-    extra_data: dict[str, Any] | None = None
-    if _config().comfy_api_key:
-        extra_data = {"api_key_comfy_org": _config().comfy_api_key}
+    extra_data = _extra_data(wf)
     if not wait:
         if save_dir:
             return {

@@ -25,8 +25,8 @@ notes:
     UNETLoader (minimax_h3_{fl2va|ref2va}_pruned_int8_convrot is the template
     default; prefer pruned builds) + CLIPLoader type=minimax + two VAELoaders
     (video, audio). Decode with VAEDecode + VAEDecodeAudio, then CreateVideo
-    at 24 fps muxes them. Comfy Kitchen attention cannot run int8_convrot -
-    use a bf16 build with that backend.
+    at 24 fps muxes them. Comfy Kitchen attention runs int8_convrot
+    (confirmed locally 2026-12-14); try a bf16 build only if that backend errors.
   sampling: >-
     CFG-distilled: BasicGuider + SamplerCustomAdvanced, no negative prompt.
     20 steps, res_multistep/simple. Simple shots look done by 12-16; fine

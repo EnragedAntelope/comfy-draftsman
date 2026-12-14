@@ -110,3 +110,35 @@ def prune_sweep_sheets(root: Path) -> None:
             with contextlib.suppress(OSError):
                 if sheet.stat().st_mtime < cutoff:
                     sheet.unlink()
+
+
+_PARTIAL_SUFFIXES = (".part", ".partial", ".crdownload", ".download", ".incomplete", ".aria2", ".tmp")
+
+
+def unfinished_download(value: str, roots: list[str]) -> str | None:
+    """Why a model file ComfyUI doesn't list may be missing: a partial download of
+    it, or its subfolder already there without it. ``roots`` are ComfyUI's model
+    folders; on a remote instance they don't exist here, which says nothing."""
+    parts = value.replace("\\", "/").split("/")
+    if ".." in parts or ":" in value or not parts[0]:
+        return None
+    name, folder_exists = parts[-1].lower(), None
+    for root in roots:
+        folder = Path(root, *parts[:-1])
+        with contextlib.suppress(OSError):
+            if not folder.is_dir():
+                continue
+            files = [f for f in folder.iterdir() if f.name.lower().endswith(_PARTIAL_SUFFIXES)]
+            own = [f for f in files if f.name.lower().startswith(name)]
+            if len(parts) > 1:
+                # a browser or huggingface-cli names the partial file by a number or hash
+                own = own or files or list((folder / ".cache/huggingface/download").rglob("*.incomplete"))
+                folder_exists = folder_exists or folder
+            if own:
+                return (
+                    f"an unfinished download is there: {own[0].name} ({own[0].stat().st_size / 1e9:.1f} GB "
+                    f"so far, in {folder}) - wait for it to finish, then retry"
+                )
+    if folder_exists:
+        return f"its folder {folder_exists} exists but the file is not in it - still downloading, or under another name?"
+    return None

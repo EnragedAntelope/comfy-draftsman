@@ -834,6 +834,7 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                                "through) or pick a replacement yourself from list_models('loras')"),
                             node.id,
                             input=name,
+                            value=value,
                         )
                     )
                 elif _authoritative_combo(node.type, choices, object_info, spec):
@@ -849,6 +850,7 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                                if re.search(r"\.(png|jpe?g|webp)$", str(value), re.IGNORECASE) else ""),
                             node.id,
                             input=name,
+                            value=value,
                             suggestion=close[0] if close else None,
                         )
                     )

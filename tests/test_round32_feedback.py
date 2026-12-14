@@ -187,10 +187,10 @@ def test_size_note_names_the_wired_resolution_node():
 def test_an_unlisted_model_file_in_an_edit_triggers_a_refresh():
     oi = {"UNETLoader": {"input": {"required": {"unet_name": [["old.safetensors"]]}}, "output": ["MODEL"]}}
     ops = [{"op": "set_widget", "node_id": 1, "input": "unet_name", "value": "new.safetensors"}]
-    assert server._names_unlisted_file(ops, oi)
+    assert server._unlisted_files(ops, oi)
     ops[0]["value"] = "old.safetensors"
-    assert not server._names_unlisted_file(ops, oi)
-    assert not server._names_unlisted_file([{"op": "set_widget", "value": 7}], oi)
+    assert not server._unlisted_files(ops, oi)
+    assert not server._unlisted_files([{"op": "set_widget", "value": 7}], oi)
 
 
 def test_cached_sampler_is_reported_and_popped():

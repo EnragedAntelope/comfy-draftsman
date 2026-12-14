@@ -56,11 +56,53 @@ def is_text_display(class_type: str) -> bool:
     return _TEXT_DISPLAY_RE.search(class_type) is not None
 
 
-def _fit_size(node: Node, object_info: dict[str, Any]) -> list[float]:
+# Widgets a pack's JS adds or sizes itself, invisible in the schema: the node's
+# computeSize() height, measured in the editor 2026-12-14.
+_JS_MIN_H = {
+    "TriggerWord Toggle (LoraManager)": 284.0,
+    "Lora Loader (LoraManager)": 366.0,
+    "Lora Stacker (LoraManager)": 346.0,
+    "Lora Randomizer (LoraManager)": 690.0,
+    "Lora Pool (LoraManager)": 558.0,
+}
+
+
+def min_height(node: Node, object_info: dict[str, Any]) -> float:
+    """The height the editor grows this node to on load, whatever size was saved
+    (LiteGraph computeSize, checked against the live editor: 20px per slot row,
+    24 per widget, 58 per multiline text box). 0 when the class is unknown."""
+    schema = object_info.get(node.type)
+    if schema is None or node.type in VIRTUAL_TYPES:
+        return 0.0
+    sockets = {s.name for s in node.inputs}
+    try:
+        slots = w.widget_slot_names(node.type, object_info, node.widgets_values, sockets)
+        specs = w.widget_specs(node.type, object_info, node.widgets_values, sockets)
+    except ValueError:
+        slots, specs = [], {}
+    if isinstance(node.widgets_values, list):
+        slots = slots[: len(node.widgets_values)]  # dynamic nodes draw only the widgets in use
+    if w.is_custom_node(node.type, object_info):
+        slots = slots[:MAX_WIDGET_ROWS]  # a pack with dozens of widgets usually hides most in its JS
+
+    def multiline(name: str) -> bool:
+        spec = specs.get(name)
+        return (isinstance(spec, list | tuple) and len(spec) > 1 and isinstance(spec[1], dict)
+                and bool(spec[1].get("multiline")))
+
+    rows = sum(1 for s in node.inputs if not s.widget_name)
+    # a growing socket list always draws one free slot past the wired ones
+    rows += sum(1 for _, spec in w._iter_schema_inputs(schema) if w.autogrow_template(spec) is not None)
+    height = 10.0 + 20.0 * max(rows, len(node.outputs)) + sum(58.0 if multiline(s) else 24.0 for s in slots)
+    return max(height, _JS_MIN_H.get(node.type, 0.0))
+
+
+def fit_size(node: Node, object_info: dict[str, Any]) -> list[float]:
     """The estimate as a MINIMUM, like the frontend's computeSize: a size the
     editor saved (a pack's tall JS widget, a node the user enlarged) is real,
     and shrinking it to the estimate makes the next node in the column overlap."""
     est = estimate_size(node.type, object_info, _node_widget_count(node))
+    est = (est[0], max(est[1], min_height(node, object_info)))
     stored = node.size if isinstance(node.size, list | tuple) and len(node.size) >= 2 else []
     return [
         max(float(e), float(stored[i]) if i < len(stored) and isinstance(stored[i], int | float) else 0.0)
@@ -177,7 +219,7 @@ def apply_layout(
     for nid in rank:
         node = wf.nodes[nid]
         if node.type not in VIRTUAL_TYPES:
-            node.size = _fit_size(node, object_info)
+            node.size = fit_size(node, object_info)
 
     columns: dict[int, list[int]] = {}
     for nid, r in rank.items():
@@ -239,19 +281,24 @@ def apply_layout(
             y_cursor += note.size[1] + Y_GAP
 
 
-def visible_box(n: Node) -> tuple[float, float, float, float]:
+def visible_box(n: Node, object_info: dict[str, Any] | None = None) -> tuple[float, float, float, float]:
     """What the canvas draws: a collapsed node keeps its expanded ``size`` but
     shows only its title pill, which sits ABOVE ``pos`` (LiteGraph draws the
-    title bar at pos.y - 30) and is about as wide as its title text."""
+    title bar at pos.y - 30) and is about as wide as its title text. With
+    ``object_info``, a node saved shorter than the editor draws it counts at its
+    drawn height."""
     x, y = n.pos[0], n.pos[1]
     if n.flags.get("collapsed"):
         # ponytail: ~8px per title character, not a font measurement
         width = min(n.size[0], 8.0 * len(n.title or n.type) + 40.0)
         return (x, y - 30.0, x + width, y)
-    return (x, y, x + n.size[0], y + n.size[1])
+    height = max(n.size[1], min_height(n, object_info)) if object_info else n.size[1]
+    return (x, y, x + n.size[0], y + height)
 
 
-def nudge_overlaps(wf: Workflow, gap: float = 20.0, max_passes: int = 12) -> list[int]:
+def nudge_overlaps(
+    wf: Workflow, gap: float = 20.0, max_passes: int = 12, object_info: dict[str, Any] | None = None
+) -> list[int]:
     """Smallest fix for a hand-made layout: of each overlapping pair, move the
     newer (higher id) node right or down - whichever is the shorter move that
     lands clear of every other node (else the shorter one). Nodes just added
@@ -260,13 +307,13 @@ def nudge_overlaps(wf: Workflow, gap: float = 20.0, max_passes: int = 12) -> lis
     moved: set[int] = set()
 
     def hits(box: tuple[float, float, float, float], skip: int) -> list[tuple[int, tuple[float, float, float, float]]]:
-        return [(nid, b) for nid, b in ((n.id, visible_box(n)) for n in wf.nodes.values())
+        return [(nid, b) for nid, b in ((n.id, visible_box(n, object_info)) for n in wf.nodes.values())
                 if nid != skip and box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3]]
 
     for _ in range(max_passes):
         changed = False
         for node in sorted(wf.nodes.values(), key=lambda n: n.id):
-            box = visible_box(node)
+            box = visible_box(node, object_info)
             # only older nodes push this one (an older node never moves for a newer one)
             blockers = [b for nid, b in hits(box, node.id) if nid < node.id]
             if not blockers:
@@ -378,7 +425,7 @@ def apply_staged_layout(
         # absent from object_info, so estimate_size would flatten a 75x26 Reroute
         # and a multiline primitive alike into the generic unknown-class box
         if node.type not in VIRTUAL_TYPES:
-            node.size = _fit_size(node, object_info)
+            node.size = fit_size(node, object_info)
 
     # bands hold cluster heads only; companions ride along with their source
     bands: dict[int, list[int]] = {}

@@ -11,8 +11,13 @@ from __future__ import annotations
 import cmath
 import io
 import math
+import re
+import shutil
 import statistics
+import subprocess
+import tempfile
 from array import array
+from pathlib import Path
 
 from PIL import Image as PILImage
 
@@ -211,6 +216,50 @@ def crop_guide(img: PILImage.Image, size: int = 384, boxes: list[list[float]] | 
         draw.rectangle(rect, outline=(255, 40, 40), width=2)
         draw.text((rect[0] + 3, rect[1] + 3), str(n), fill=(255, 40, 40))
     return guide
+
+
+STRIP_FRAMES = 6
+_VIDEO_RE = re.compile(r"\.(mp4|webm|mov|mkv|avi|m4v|gif)$", re.IGNORECASE)
+
+
+def is_video(filename: str) -> bool:
+    return _VIDEO_RE.search(filename) is not None
+
+
+def video_strip(data: bytes, filename: str, frames: int = STRIP_FRAMES) -> PILImage.Image | None:
+    """Frames spread evenly over a clip, side by side, each fitted into 256px. One
+    still hides what appears only part-way through. None when ffmpeg is missing
+    or can't read the file."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        return None
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = Path(tmp) / f"clip{Path(filename).suffix}"
+        clip.write_bytes(data)
+        base = [ffmpeg, "-nostdin", "-hide_banner", "-protocol_whitelist", "file,pipe", "-i", str(clip)]
+        try:
+            # no output file: ffmpeg prints the container info and exits non-zero
+            info = subprocess.run(base, capture_output=True, timeout=30).stderr.decode("utf-8", "replace")
+            found = re.search(r"Duration: (\d+):(\d+):([\d.]+)", info)
+            if not found:
+                return None
+            seconds = int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3])
+            if seconds <= 0:
+                return None
+            graph = (
+                f"fps={frames / seconds:.6f},"
+                "scale=256:256:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+                f"tile={frames}x1"
+            )
+            run = subprocess.run(
+                [*base, "-vf", graph, "-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"],
+                capture_output=True, timeout=120,
+            )
+            strip = PILImage.open(io.BytesIO(run.stdout))
+            strip.load()
+            return strip
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
 
 
 def to_png(img: PILImage.Image) -> bytes:
