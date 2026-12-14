@@ -147,13 +147,19 @@ def _classify_by_schema(node: Node, object_info: dict[str, Any]) -> str | None:
             # the loader/LoRA chain; filing them under Sampling strands them
             # thousands of px from the model they patch
             return "models"
-        if "loaders" in category:
+        if "loaders" in category or (
+            out_types & {"MODEL", "CLIP", "VAE"}
+            and not in_types & {"MODEL", "CLIP", "VAE", "IMAGE", "LATENT", "CONDITIONING"}
+        ):
+            # makes a model from nothing but file names: a loader, whatever menu its
+            # pack files it under (Image Saver's "UNet loader with Name")
             return "models"
         if "conditioning" in category:
             return "conditioning"
         if "sampling" in category or "latent" in category:
             return "sampling"
-        if category.startswith("image") or category.startswith("mask"):
+        # the whole word: "ImageSaver/utils" is a pack's menu, not an image effect
+        if re.match(r"(image|mask)s?(?![a-z0-9])", category):
             return "post"
         # category didn't decide - infer from the data types flowing through
         if "CONDITIONING" in out_types:

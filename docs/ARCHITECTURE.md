@@ -824,6 +824,22 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   axis's ops in axis order, its label the axis labels joined by ` / `, so a
   3-subject x 3-shot matrix sends 6 op lists, not 9 copies. The 24-run cap
   applies to the product.
+- **Every run carries `extra_pnginfo.workflow`** (`server._extra_data`), as the browser
+  sends it: save nodes embed it and some nodes read it. A sweep cell gets its own
+  variant with the driven seed written back (`_with_seed`), never the session graph.
+- **Video strips need ffmpeg** (`imaging.video_strip`, found on PATH, run in a thread
+  with a timeout). It is optional on purpose: no Python video dependency for one sheet.
+  `SaveVideo` reports its mp4 under the `images` output key, so file type is decided
+  by extension (`is_video`), not by key.
+- **An unknown class is looked up before it is refused.** `_object_info_for` asks
+  `/object_info/<class>` for names the cache lacks (edit, import), since a pack can
+  appear with a ComfyUI restart mid-session. `search_nodes` has no name to ask for, so
+  a miss re-reads everything, at most once a minute (`_STALE_SEARCH_S`).
+- **`layout.min_height` mirrors LiteGraph's `computeSize`** (20 px per slot row, 24 per
+  widget, 58 per multiline box), since the editor grows a node to it on load whatever
+  size was saved. Packs whose JS adds widgets are listed in `_JS_MIN_H`, measured in
+  the editor. Pack nodes count at most `MAX_WIDGET_ROWS` widgets: one that declares
+  dozens usually hides them, and counting them made false overlaps in saved graphs.
 - **LoadImage takes paths its combo never lists.** The `image` combo holds only
   the input folder's root, but LoadImage's `VALIDATE_INPUTS` makes ComfyUI skip
   the combo check and test `exists_annotated_filepath` instead, which accepts
@@ -1085,7 +1101,6 @@ Open:
   the families' YAMLs still name no latent node, and the live widget steps
   (EmptyLatentImage 8; EmptySD3LatentImage / EmptyHunyuanLatentVideo 16) say what the
   editor allows, not what the model needs - so still open.
-- **[OPEN] `refresh_node` / `sync_node_schema` to re-read a node's live schema after install.** Reported as Feature 1: installing a custom node pack mid-session leaves `get_node_info` / `search_nodes` serving the stale pre-install schema until the process restarts. A `refresh_node` tool (or `sync_node_schema` call) that re-fetches `/object_info` for one class — or invalidates the catalog cache — would close it without a restart. Large: needs a cache-invalidation contract in `comfy/catalog.py` and `server._object_info`, plus a scope decision (one class vs. whole doc). Deferred from round 26; validate against a live instance before implementing.
 - **[OPEN] Face-likeness scoring for sweeps.** Reported 2026-11-24: reference-identity sweeps (turnarounds, character sheets) want per-cell similarity to the reference so cells rank without eyeballing. The reporter did it in ~50 lines with insightface buffalo_l ONNX files (SCRFD det_10g + ArcFace w600k_r50) on onnxruntime CPU. Report head yaw (nose offset from the eye midpoint / eye distance) beside it, since similarity alone rewards copying the reference pose. Deferred: it adds onnxruntime as an optional dependency and model-file discovery under models/insightface; design it as an optional extra (`score="face"`) that says nothing when the models are absent. Also deferred from the same report: sweeps above 24 runs and background sweeps.
 - **[OPEN] `diff_workflow` to show what changed between two workflow revisions.** Reported as Nice-to-have 3: callers currently export → hand-diff JSON to see what moved. A `diff_workflow(a, b)` returning added/removed/changed nodes + edges (bounded, like the rest of the surface) would replace that. Deferred from round 26; design the output shape to stay under the tool-surface token ceiling.
 - **[OPEN] Elicitation on the 2026-07-28 protocol.** mcp 2.x carries elicitation in an `InputRequiredResult` round-trip on that protocol, and `ctx.elicit` raises `NoBackChannelError` there, so `_confirm` takes its documented fallback (`*_confirmation_required` + the explicit confirm flag) even for an eliciting client. Pre-2026 handshakes (`initialize`, what clients send today) still get the dialog. The native path is a resolver (`Annotated[ElicitationResult[...], Resolve(fn)]` returning `Elicit(...)`), but each gate decides *whether* to ask deep inside the tool (paid nodes, foreign queue jobs, existing file), so it means lifting those checks into resolvers. Do it when a client negotiates 2026 by default.

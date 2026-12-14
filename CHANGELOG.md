@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.25.22 - video sweep and stale cache feedback
+
+### Fixed
+
+- `run_workflow` and sweeps send the workflow with the prompt (`extra_pnginfo`),
+  as the browser does: saved files drag back into ComfyUI, and nodes that read it
+  stop logging errors. A sweep cell embeds its own variant and seed; a seed
+  inside a subgraph keeps its saved value there.
+- `edit_workflow` and `import_workflow` look a class missing from the cached
+  schema up on the instance before calling it "not installed", so a pack added
+  by a ComfyUI restart works at once. `search_nodes` re-reads the schema when
+  nothing matches by name and the cache is over a minute old.
+- `organize_workflow` files a loader that a pack lists in its own menu (Image
+  Saver's "UNet loader with Name") under Models & LoRAs, not Post-Processing.
+- Layout uses the height the editor really draws: wired growing inputs (H3
+  reference images), every multiline box, and LoRA Manager's JS widgets.
+  `edit_workflow` gives a new node that size, and the `overlap` lint and
+  `layout="nudge"` count a node saved shorter at its drawn height.
+- The `minimax_h3` floor no longer says Comfy Kitchen attention can't run
+  int8_convrot.
+- A sweep uses a run's still image even when a video is listed before it.
+
+### Added
+
+- Sweeps of video workflows return `frame_strips`: one row per video, 6 frames
+  from start to end. Needs `ffmpeg` on the server's PATH; the result says so
+  when a strip could not be made.
+- `search_nodes` also finds nodes by a word in a dropdown value
+  (`matched_choice`), model file names excluded.
+- `search_node_packs` adds packs whose node class names contain the query: the
+  registry's text search for "RTX" left out NVIDIA's own pack.
+- A model file ComfyUI doesn't list is reported as an unfinished download, or
+  as absent from a folder that exists (local instances only).
+
+### Changed
+
+- Sweep text: a text repeated in another node, or inside a longer one such as a
+  log, is shown once and named after that. A node's later texts are clipped at
+  300 characters (`get_run_status(full_output=)` has the whole text).
+
 ## 0.25.21 - import control and find_workflow feedback
 
 ### Fixed

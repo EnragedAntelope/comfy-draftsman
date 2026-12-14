@@ -384,7 +384,7 @@ def lint(
 
     findings.extend(_missing_prompt_previews(wf, object_info))
     findings.extend(_output_behind_lazy_input(wf, object_info))
-    findings.extend(_overlap_findings(wf))
+    findings.extend(_overlap_findings(wf, object_info))
     findings.extend(group_findings(wf))
     findings.extend(_uncaptured_metadata(wf))
     findings.extend(_text_only_encoder_findings(wf))
@@ -704,7 +704,7 @@ def group_findings(wf: Workflow) -> list[dict[str, Any]]:
     return findings
 
 
-def _overlap_findings(wf: Workflow) -> list[dict[str, Any]]:
+def _overlap_findings(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
     """Overlapping nodes make workflows unreadable - reported as ONE finding.
 
     Every node involved in any overlap is collected and named once. The previous
@@ -712,7 +712,7 @@ def _overlap_findings(wf: Workflow) -> list[dict[str, Any]]:
     the default position (i.e. anything built with edit_workflow and not yet
     organized) produced N*(N-1)/2 findings that all said the same thing.
     """
-    boxes = [(n.id, _visible_box(n)) for n in wf.nodes.values()]
+    boxes = [(n.id, _visible_box(n, object_info)) for n in wf.nodes.values()]
     involved: set[int] = set()
     pairs = 0
     for i, (id_a, a) in enumerate(boxes):

@@ -264,7 +264,7 @@ async def test_run_workflow_injects_comfy_api_key_when_set(monkeypatch, wired):
     client, wf_id = wired
     result = await server.run_workflow(wf_id, wait=False)
     assert result == {"status": "queued", "prompt_id": "p123"}
-    assert client.queued_extra_data == {"api_key_comfy_org": "secret-key"}
+    assert client.queued_extra_data["api_key_comfy_org"] == "secret-key"
 
 
 async def test_run_workflow_wait_injects_comfy_api_key_when_set(monkeypatch, wired):
@@ -272,13 +272,14 @@ async def test_run_workflow_wait_injects_comfy_api_key_when_set(monkeypatch, wir
     client, wf_id = wired
     result = await server.run_workflow(wf_id, return_preview=False)
     assert result["status"] == "success"
-    assert client.run_extra_data == {"api_key_comfy_org": "secret-key"}
+    assert client.run_extra_data["api_key_comfy_org"] == "secret-key"
 
 
-async def test_run_workflow_no_extra_data_without_api_key(wired):
+async def test_run_workflow_embeds_workflow_and_no_key_without_one(wired):
     client, wf_id = wired
     await server.run_workflow(wf_id, wait=False)
-    assert client.queued_extra_data is None
+    assert list(client.queued_extra_data) == ["extra_pnginfo"]
+    assert client.queued_extra_data["extra_pnginfo"]["workflow"]["version"] == 0.4
     client, wf_id = wired
     client.output_bytes = b"mp4-ish junk"
     result = await server.run_workflow(wf_id)

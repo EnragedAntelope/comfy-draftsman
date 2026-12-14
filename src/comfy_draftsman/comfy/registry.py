@@ -99,6 +99,22 @@ class RegistryClient:
         return {"resolved": resolved, "unresolved": unresolved, "packs": list(packs.values())}
 
     async def search_packs(self, query: str, limit: int = 10) -> list[dict[str, Any]]:
-        response = await self._get("/nodes/search", params={"search": query, "limit": limit})
-        response.raise_for_status()
-        return [self._pack_info(n) for n in response.json().get("nodes", [])]
+        """Packs matching by name/description, then packs that provide a node whose
+        class name contains the query: the registry's text search ranks "RTX" without
+        NVIDIA's own pack, whose nodes are named RTX*."""
+        text, by_node = await asyncio.gather(
+            self._get("/nodes/search", params={"search": query, "limit": limit}),
+            self._get("/nodes/search", params={"comfy_node_search": "".join(query.split()), "limit": 5}),
+        )
+        text.raise_for_status()
+        packs = [self._pack_info(n) for n in text.json().get("nodes") or []]
+        if by_node.status_code == 200:
+            body = by_node.json()
+            seen = {p["pack_id"] for p in packs}
+            # a generic word ("video") is in hundreds of packs' nodes, in no useful order
+            if (body.get("total") or 0) <= 20:
+                packs += [
+                    {**self._pack_info(n), "matched_by": "node class name"}
+                    for n in body.get("nodes") or [] if n.get("id") not in seen
+                ]
+        return packs

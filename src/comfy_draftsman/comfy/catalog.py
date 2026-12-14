@@ -9,6 +9,7 @@ truncated.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ..graph import widgets as w
@@ -16,6 +17,7 @@ from ..graph import widgets as w
 MAX_COMBO_CHOICES = 24
 MAX_TOOLTIP_CHARS = 600  # long enough for a tooltip that explains each combo option
 MAX_TRIGGER_TAGS = 15
+_MAX_CHOICE_HITS = 5
 
 # An autogrow container can declare up to 50 synthesized slot names. The names
 # are a visible arithmetic pattern ("image0".."image49"), so a few plus the
@@ -69,7 +71,9 @@ def search_nodes(
     category: str | None = None,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
-    """Case-insensitive substring search over class name, display name, description."""
+    """Case-insensitive substring search over class name, display name, description,
+    then a few nodes that offer the query as a word in a dropdown value
+    ("rtx" -> ImageResizeKJv2's nvidia_rtx_vsr), marked ``matched_choice``."""
     q = query.lower().strip()
     hits: list[tuple[int, dict[str, Any]]] = []
     for class_type, schema in object_info.items():
@@ -112,9 +116,34 @@ def search_nodes(
             text = f"{hit['class_type']} {hit['display_name']} {schema.get('description') or ''}".lower()
             if hit["class_type"] not in seen and (matched := sum(word in text for word in words)):
                 hits.append((10 - matched, hit))
+    if q:
+        hits += _choice_hits(object_info, q, category, {h["class_type"] for _, h in hits})
     # core nodes ahead of pack nodes at equal rank
     hits.sort(key=lambda pair: (pair[0], w.is_custom_node(pair[1]["class_type"], object_info), pair[1]["class_type"]))
     return [h for _, h in hits[:limit]]
+
+
+def _choice_hits(
+    object_info: dict[str, Any], q: str, category: str | None, seen: set[str]
+) -> list[tuple[int, dict[str, Any]]]:
+    word = re.compile(rf"(?<![a-z0-9]){re.escape(q)}(?![a-z0-9])")
+    found: list[tuple[int, dict[str, Any]]] = []
+    for hit in search_nodes(object_info, "", category, limit=len(object_info)):
+        if len(found) == _MAX_CHOICE_HITS:
+            break
+        if hit["class_type"] in seen:
+            continue
+        for name, spec in w._iter_schema_inputs(object_info[hit["class_type"]]):
+            choice = next(
+                (c for c in w.combo_choices(spec) or [] if isinstance(c, str)
+                 # file names are list_models' job: a model name would match every loader
+                 and not re.search(r"[\\/]|\.[a-z0-9]{2,11}$", c.lower()) and word.search(c.lower())),
+                None,
+            )
+            if choice is not None:
+                found.append((20, {**hit, "matched_choice": f"{name}={choice[:60]}"}))
+                break
+    return found
 
 
 def _sub_widget_descriptors(parent: str, option: dict[str, Any]) -> list[dict[str, Any]]:

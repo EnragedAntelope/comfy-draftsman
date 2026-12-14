@@ -54,6 +54,7 @@ class ComfyClient:
         self.client_id = uuid.uuid4().hex
         self._http = httpx.AsyncClient(base_url=self.base_url, timeout=config.request_timeout)
         self._object_info: dict[str, Any] | None = None
+        self.object_info_at = 0.0  # time.monotonic() of the last full read
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -84,6 +85,7 @@ class ComfyClient:
     async def get_object_info(self, refresh: bool = False) -> dict[str, Any]:
         if self._object_info is None or refresh:
             self._object_info = await self._get_json("/object_info")
+            self.object_info_at = time.monotonic()
         return self._object_info
 
     async def get_node_schemas(self, class_types: list[str]) -> dict[str, Any]:
@@ -99,6 +101,11 @@ class ComfyClient:
 
     async def list_model_folders(self) -> list[str]:
         return await self._get_json("/models")
+
+    async def list_model_paths(self) -> list[str]:
+        """Every folder ComfyUI reads models from, as paths on ITS machine."""
+        kinds = await self._get_json("/experiment/models")
+        return list(dict.fromkeys(str(p) for kind in kinds for p in kind.get("folders") or []))
 
     async def list_models(self, folder: str) -> list[str]:
         return await self._get_json(f"/models/{quote(folder, safe='')}")
