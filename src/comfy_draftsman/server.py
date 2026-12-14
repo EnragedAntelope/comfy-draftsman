@@ -836,7 +836,7 @@ async def search_nodes(
     object_info = await _object_info()
     results = catalog_search(object_info, query, category=category or None, limit=limit)
     if all("matched_choice" in r for r in results) and (
-        time.monotonic() - getattr(_client(), "object_info_at", 0.0) > _STALE_SEARCH_S
+        time.monotonic() - getattr(_client(), "object_info_at", float("-inf")) > _STALE_SEARCH_S
     ):
         # nothing by name: the pack may be newer than the cache (ComfyUI restarted)
         object_info = await _object_info(refresh=True)

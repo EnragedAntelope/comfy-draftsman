@@ -54,7 +54,7 @@ class ComfyClient:
         self.client_id = uuid.uuid4().hex
         self._http = httpx.AsyncClient(base_url=self.base_url, timeout=config.request_timeout)
         self._object_info: dict[str, Any] | None = None
-        self.object_info_at = 0.0  # time.monotonic() of the last full read
+        self.object_info_at = float("-inf")  # time.monotonic() of the last full read
 
     async def close(self) -> None:
         await self._http.aclose()
