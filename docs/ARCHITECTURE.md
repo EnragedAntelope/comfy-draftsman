@@ -835,6 +835,18 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   `/object_info/<class>` for names the cache lacks (edit, import), since a pack can
   appear with a ComfyUI restart mid-session. `search_nodes` has no name to ask for, so
   a miss re-reads everything, at most once a minute (`_STALE_SEARCH_S`).
+- **A `set_widget` by `index` is checked when the position has a name.**
+  `server._index_write_value` names the position (`_widget_names`: the pack's saved
+  names, else the schema walk when `positional_mapping_plausible`) and runs the same
+  check as a by-name write; on a subgraph instance the proxy entry names the inner
+  node. Only a position nothing names (pack state past the schema) stays raw. Agents
+  reach for `index` whenever a summary shows bare value lists, so `inspect_workflow`
+  prints `widget_names` beside them, inner subgraph nodes included.
+- **Model files are matched by file name across subfolders.** Templates name files
+  bare; `validate.listed_spelling` points a value at the one listed file with that
+  name in a file combo (two in different folders: no guess), so `create_workflow`
+  (`_resolve_subfolder_files`, reported as `model_paths_resolved`) and `set_widget`
+  both land on the installed path.
 - **`layout.min_height` mirrors LiteGraph's `computeSize`** (20 px per slot row, 24 per
   widget, 58 per multiline box), since the editor grows a node to it on load whatever
   size was saved. Packs whose JS adds widgets are listed in `_JS_MIN_H`, measured in

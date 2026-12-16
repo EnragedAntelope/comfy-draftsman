@@ -174,9 +174,11 @@ def listed_spelling(
     socket_names: set[str] | None = None,
 ) -> Any:
     """A file path written with the other separator ('ideogram/x.safetensors'
-    where Windows lists 'ideogram\\x.safetensors') as the combo lists it; any
-    other value comes back unchanged. ComfyUI matches combo values exactly."""
-    if not isinstance(value, str) or ("/" not in value and "\\" not in value) or class_type not in object_info:
+    where Windows lists 'ideogram\\x.safetensors'), or a file name the combo
+    lists once under a subfolder (a template's 'x.safetensors' kept as
+    'flux/x.safetensors'), as the combo lists it; any other value comes back
+    unchanged. ComfyUI matches combo values exactly."""
+    if not isinstance(value, str) or class_type not in object_info:
         return value
     try:
         spec = w.widget_specs(class_type, object_info, widgets_values, socket_names).get(input_name)
@@ -188,6 +190,11 @@ def listed_spelling(
     for alt in (value.replace("/", "\\"), value.replace("\\", "/")):
         if alt in choices:
             return alt
+    if _looks_like_file_combo(choices):
+        base = re.split(r"[/\\]", value)[-1]
+        same = [c for c in choices if isinstance(c, str) and re.split(r"[/\\]", c)[-1] == base]
+        if len(same) == 1:  # two same-named files in different folders: no guess
+            return same[0]
     return value
 
 
