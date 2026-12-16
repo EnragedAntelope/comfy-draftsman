@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.25.23 - subgraph widget and dropdown feedback
+
+### Fixed
+
+- `set_widget` by `index` checks the value like a by-name write whenever the
+  position maps to a named widget, including a subgraph instance's proxied
+  widget (checked against its inner node). A bad ResolutionSelector
+  `aspect_ratio` or LoadImage file now fails at edit time, not at run time.
+  `"force": true` still overrides; a position no widget name covers stays raw.
+- `create_workflow` from a template points a bare model file name at the one
+  installed file of that name in a subfolder (`krea2_turbo_fp8_scaled.safetensors`
+  kept as `krea2/...`) and lists the changes as `model_paths_resolved`.
+  `set_widget` resolves a bare file name the same way.
+
+### Added
+
+- `inspect_workflow` lists `widget_names` (in widgets order) for every node whose
+  class is installed, inner subgraph nodes included, so `set_widget_in_definition`
+  needs no guessing (a text primitive's widget is `value`).
+
 ## 0.25.22 - video sweep and stale cache feedback
 
 ### Fixed

@@ -114,7 +114,7 @@ async def test_template_reports_missing_files(env, monkeypatch, missing):
     result = await server.create_workflow("template", template="test")
     assert bool(result.get("template_findings")) is missing
     # the cache is re-read only when it finds an error: a refresh stalls ComfyUI
-    assert client.refreshes == ([False, True] if missing else [False])
+    assert client.refreshes == ([False, False, True] if missing else [False, False])
 
 
 @pytest.mark.parametrize("save", [False, True])

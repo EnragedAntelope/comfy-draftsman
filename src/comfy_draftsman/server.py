@@ -594,7 +594,35 @@ def _widget_preview(n) -> Any:
     return {k: _clip(v) for k, v in dict(n.widgets_values).items()}
 
 
-def _subgraph_summary(sg: dict[str, Any], wf: Workflow | None = None) -> dict[str, Any]:
+def _widget_names(
+    class_type: str, values: Any, properties: Any, sockets: set[str], object_info: dict[str, Any]
+) -> list[str] | None:
+    """The widget name at each widgets_values position, where the mapping can be
+    trusted; None for an unknown class or a pack whose saved values don't line up."""
+    if not isinstance(values, list) or class_type not in object_info:
+        return None
+    if names := saved_widget_names(properties, values, class_type):
+        return names
+    try:
+        if not positional_mapping_plausible(class_type, values, object_info, sockets):
+            return None
+        return widget_slot_names(class_type, object_info, values, sockets)[: len(values)]
+    except ValueError:
+        return None
+
+
+def _raw_sockets(n: dict[str, Any]) -> set[str]:
+    """Input names of a node still in its saved dict form (subgraph inner node)."""
+    return {i["name"] for i in n.get("inputs") or [] if isinstance(i, dict) and isinstance(i.get("name"), str)}
+
+
+def _raw_names(n: dict[str, Any], object_info: dict[str, Any]) -> list[str] | None:
+    return _widget_names(str(n.get("type")), n.get("widgets_values"), n.get("properties"), _raw_sockets(n), object_info)
+
+
+def _subgraph_summary(
+    sg: dict[str, Any], wf: Workflow | None = None, object_info: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Readable view of one subgraph definition: inner nodes with widget
     previews, and inner wiring - enough to edit it in place or rebuild it flat.
 
@@ -653,6 +681,8 @@ def _subgraph_summary(sg: dict[str, Any], wf: Workflow | None = None) -> dict[st
                 "widgets": [_clip(v) for v in n.get("widgets_values") or []]
                 if isinstance(n.get("widgets_values"), list)
                 else n.get("widgets_values"),
+                # what set_widget_in_definition's `input` takes, in widgets order
+                **({"widget_names": names} if object_info and (names := _raw_names(n, object_info)) else {}),
             }
             for nid, n in sorted(nodes.items(), key=lambda kv: str(kv[0]))
         ],
@@ -1138,12 +1168,15 @@ async def create_workflow(title: str, template: str = "") -> dict[str, Any]:
     if template:
         document = await _client().get_template_workflow(template)
         wf = Workflow.from_ui(document)
+        moved = _resolve_subfolder_files(wf, await _object_info())
     else:
-        wf = Workflow.new()
+        wf, moved = Workflow.new(), []
     workflow_id = _session().create(wf, title=title)
     _persist(workflow_id)
     result = _summary(workflow_id, wf)
     if template:
+        if moved:
+            result["model_paths_resolved"] = moved[:_FINDINGS_CAP]
         errors = [f for f in (await _validated(wf))[1] if f["level"] == "error"]
         if errors:
             capped = _cap_findings(errors)
@@ -1153,6 +1186,27 @@ async def create_workflow(title: str, template: str = "") -> dict[str, Any]:
                 hint="the template does not validate here (missing model files or node classes) - list_models finds installed models, diagnose_workflow resolves missing nodes; swap values with set_widget (set_widget_in_definition inside a subgraph) or build flat",
             )
     return result
+
+
+def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[str]:
+    """Templates name model files bare ('x.safetensors'); point each one at the
+    installed file of that name when exactly one subfolder holds it. Top-level
+    nodes and subgraph inner nodes; returns what moved."""
+    moved: list[str] = []
+
+    def fix(where: str, class_type: str, values: Any, properties: Any, sockets: set[str]) -> None:
+        for i, name in enumerate(_widget_names(class_type, values, properties, sockets, object_info) or []):
+            new = listed_spelling(class_type, name, values[i], object_info, values, sockets)
+            if new != values[i]:
+                moved.append(f"{where}.{name}: {values[i]} -> {new}")
+                values[i] = new
+
+    for n in wf.nodes.values():
+        fix(f"#{n.id}", n.type, n.widgets_values, n.properties, {s.name for s in n.inputs})
+    for sg in wf.subgraph_defs().values():
+        for raw in sg.get("nodes") or []:
+            fix(f"{sg.get('name')} #{raw.get('id')}", str(raw.get("type")), raw.get("widgets_values"), raw.get("properties"), _raw_sockets(raw))
+    return moved
 
 
 @mcp.tool(annotations=_READ_INSTANCE)
@@ -1743,9 +1797,16 @@ async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
     (newer bundled templates package their graph as a subgraph)."""
     wf = _wf(workflow_id)
     summary = _summary(workflow_id, wf)
+    subgraphs = wf.subgraph_defs()
+    object_info: dict[str, Any] = {}
+    with contextlib.suppress(ComfyConnectionError):  # names are a bonus; offline still inspects
+        object_info = await _object_info()
     # where things sit, so a new node can be placed with set_pos without reading the file
     for entry in summary["nodes"]:
         n = wf.nodes[entry["id"]]
+        # the names set_widget takes, in widgets order - positions alone invite index writes
+        if names := _widget_names(n.type, n.widgets_values, n.properties, {s.name for s in n.inputs}, object_info):
+            entry["widget_names"] = names
         entry["pos"] = [round(v) for v in n.pos[:2]]
         entry["size"] = [round(v) for v in n.size[:2]]
         if n.flags.get("collapsed"):
@@ -1761,9 +1822,8 @@ async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
             budget -= len(text)
     if notes:
         summary["notes"] = notes
-    subgraphs = wf.subgraph_defs()
     if subgraphs:
-        summary["subgraphs"] = [_subgraph_summary(sg, wf) for sg in subgraphs.values()]
+        summary["subgraphs"] = [_subgraph_summary(sg, wf, object_info) for sg in subgraphs.values()]
         summary["subgraph_note"] = (
             "subgraph instances run FLATTENED - validate/run/export expand them "
             "automatically. Edit internals in place with edit_workflow's "
@@ -1854,6 +1914,39 @@ def _check_subgraph_write(wf: Workflow, node: Any, op: dict[str, Any]) -> None:
         + (f"node_id={owner}, input={name!r}" if owner is not None else
            "the inner node id from inspect_workflow's 'subgraphs'")
     )
+
+
+def _index_write_value(
+    wf: Workflow, node: Any, pos: int, op: dict[str, Any], object_info: dict[str, Any]
+) -> tuple[Any, str | None]:
+    """An index write, checked like a by-name write wherever the position maps
+    to a known widget (a subgraph instance's proxy entry maps to its inner node):
+    (value to store, widget name). Unmappable positions pass raw with name None."""
+    value = op["value"]
+    sg = wf.subgraph_defs().get(node.type)
+    if sg is not None:  # _check_subgraph_write let it through, so the proxy entry exists
+        inner_id, name = node.properties["proxyWidgets"][pos][:2]
+        inner = next((n for n in sg.get("nodes") or [] if str(n.get("id")) == str(inner_id)), None)
+        if inner is None:
+            return value, None
+        class_type, values = str(inner.get("type")), inner.get("widgets_values")
+        sockets = _raw_sockets(inner)
+    elif node.type in VIRTUAL_TYPES:
+        return value, None
+    else:
+        class_type, values = node.type, node.widgets_values
+        sockets = {slot.name for slot in node.inputs}
+        names = _widget_names(class_type, values, node.properties, sockets, object_info)
+        if not names or pos >= len(names):
+            return value, None
+        name = names[pos]
+    value = listed_spelling(class_type, name, value, object_info, values, sockets)
+    if not op.get("force") and (problem := check_widget_value(class_type, name, value, object_info, values, sockets)):
+        hint = "" if "force" in problem else (
+            f" (read as '{name}' by schema order; if this pack's saved values are shifted, \"force\": true writes it raw)"
+        )
+        raise ValueError(f"{class_type} #{node.id} widgets_values[{pos}]: {problem}{hint}")
+    return value, name
 
 
 def _replace_as_set_widget(
@@ -2295,11 +2388,12 @@ def _apply_ops(
                         f"{node.type} #{node_id}: index {pos} out of range "
                         f"(widgets_values has {len(values)})"
                     )
-                values[pos] = op["value"]
+                value, name = _index_write_value(wf, node, pos, op, object_info)
+                values[pos] = value
                 touched.add(node_id)
                 applied.append(
-                    f"set #{node_id} widgets_values[{pos}] = "
-                    f"{_clip(op['value'])!r} (raw, unchecked)"
+                    f"set #{node_id} widgets_values[{pos}] = {_clip(value)!r}"
+                    + (f" ({name})" if name else " (raw, unchecked)")
                 )
                 continue
             # match the combo's path separator even on a forced write: ComfyUI
