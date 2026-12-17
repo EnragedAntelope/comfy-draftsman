@@ -3158,6 +3158,10 @@ _PASSES_PER_STEP = {
     "dpm_2_ancestral": 2, "dpmpp_2s_ancestral": 2, "dpmpp_2s_ancestral_cfg_pp": 2,
     "dpmpp_sde": 2, "dpmpp_sde_gpu": 2, "seeds_2": 2, "seeds_3": 3, "sa_solver_pece": 2,
 }
+_PASSES_NOTE = (
+    "passes_per_step names samplers that call the model 2-3 times a step, so their "
+    "sampling_s is that multiple of a one-pass sampler's, not slowness"
+)
 
 
 def _multi_pass_samplers(api: dict[str, Any], executed: set[str]) -> dict[str, int]:
@@ -3542,9 +3546,7 @@ async def _run_sweep(
         out["timing_note"] = (
             "sampling_s = sampler/detailer step time x steps, without model loads; compare "
             "runs by it. node_s = each slow node's own run time (loads land on the node that loads)"
-            + ("; passes_per_step names samplers that call the model 2-3 times a step, so "
-               "their sampling_s is that multiple of a one-pass sampler's, not slowness"
-               if any("passes_per_step" in r for r in runs) else "")
+            + (f"; {_PASSES_NOTE}" if any("passes_per_step" in r for r in runs) else "")
             + (" - other jobs shared the queue, so elapsed_s includes model swaps"
                if any(r.get("shared_queue") for r in runs) else "")
         )
@@ -3849,6 +3851,11 @@ async def run_workflow(
         return {"status": "rejected", "error": str(e), "node_errors": e.node_errors}
     _record_submission(result["prompt_id"], workflow_id)
     result.update(warn)
+    if result.get("sampling_s") is not None:
+        ran_ids = set(result.get("ran_nodes") or []) or _api_executed(api, object_info)
+        if multi := _multi_pass_samplers(api, ran_ids):
+            result["passes_per_step"] = multi
+            result["passes_note"] = _PASSES_NOTE
     if _sampling_cached(result, api, object_info) and "elapsed_s" in result:
         result["elapsed_note"] = "sampling was reused from ComfyUI's cache - elapsed_s excludes it"
     if any(s >= _FIRST_RUN_S for s in (result.get("node_s") or {}).values()):

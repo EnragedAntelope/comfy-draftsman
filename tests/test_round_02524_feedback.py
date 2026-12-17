@@ -9,6 +9,24 @@ import random
 from comfy_draftsman import server
 from comfy_draftsman.graph.layout import nudge_overlaps, visible_box
 from comfy_draftsman.graph.model import Workflow
+from test_round27_qwen21 import SweepClient, server_state  # noqa: F401 - fixture
+
+SAMP_OI = {
+    "Samp": {
+        "input": {"required": {"sampler_name": [["euler", "seeds_2"], {}]}},
+        "output": ["IMAGE"], "output_name": ["IMAGE"], "output_node": True,
+    }
+}
+
+
+class _TimedClient(SweepClient):
+    async def get_object_info(self, refresh=False):
+        return SAMP_OI
+
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+        res = await super().run_and_wait(api, timeout, extra_data, front)
+        res.update(sampling_s=10.0, ran_nodes=["1"])
+        return res
 
 
 def _overlapping(wf: Workflow) -> list[tuple[int, int]]:
@@ -49,3 +67,27 @@ def test_multi_pass_samplers_are_named_only_when_they_ran():
     assert server._multi_pass_samplers(api, {"1", "2", "4"}) == {"seeds_2": 2}
     assert server._multi_pass_samplers(api, {"1", "3"}) == {"seeds_2": 2, "dpmpp_sde": 2}
     assert server._multi_pass_samplers(api, {"2"}) == {}
+
+
+async def test_run_and_sweep_name_a_two_pass_sampler(server_state):  # noqa: F811
+    server_state._State.client = _TimedClient()
+    try:
+        wf = Workflow.new()
+        node = wf.add_node("Samp", object_info=SAMP_OI)
+        node.widgets_values = ["seeds_2"]
+        wf_id = server_state._session().create(wf, title="t")
+        body = await server.run_workflow(wf_id, allow_invalid=True, return_preview=False)
+        body = body[0] if isinstance(body, list) else body
+        assert body["passes_per_step"] == {"seeds_2": 2} and "not slowness" in body["passes_note"]
+        sweep = await server.run_workflow(
+            wf_id, allow_invalid=True, return_preview=False,
+            sweep={"variants": [{"label": label, "ops": [
+                {"op": "set_widget", "node_id": node.id, "input": "sampler_name", "value": value}]}
+                for label, value in (("s", "seeds_2"), ("e", "euler"))]},
+        )
+        sweep = sweep[0] if isinstance(sweep, list) else sweep
+        runs = {r["label"]: r for r in sweep["runs"]}
+        assert runs["s"]["passes_per_step"] == {"seeds_2": 2} and "passes_per_step" not in runs["e"]
+        assert "not slowness" in sweep["timing_note"]
+    finally:
+        server_state._State.client = None

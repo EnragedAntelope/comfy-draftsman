@@ -11,9 +11,10 @@
 
 ### Added
 
-- Sweep runs whose sampler calls the model 2-3 times per step (`seeds_2`, `heun`,
-  `dpmpp_sde`, `dpm_2`, ...) carry `passes_per_step`, and the timing note says
-  their `sampling_s` is that multiple of a one-pass sampler's, not slowness.
+- `run_workflow` results and sweep runs whose sampler calls the model 2-3 times
+  per step (`seeds_2`, `heun`, `dpmpp_sde`, `dpm_2`, ...) carry `passes_per_step`,
+  with a note that their `sampling_s` is that multiple of a one-pass sampler's,
+  not slowness.
 
 ## 0.25.23 - subgraph widget and dropdown feedback
 

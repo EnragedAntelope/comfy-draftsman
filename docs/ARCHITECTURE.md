@@ -814,8 +814,8 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   starts), so a face pass or a model load is visible per node.
   A run whose sampler calls the model more than once per step (heun, dpm_2,
   dpmpp_sde, seeds_2/3 ... `server._PASSES_PER_STEP`, read from ComfyUI's
-  k_diffusion samplers) carries `passes_per_step`, so its 2-3x `sampling_s` is not
-  read as a slow setting.
+  k_diffusion samplers) carries `passes_per_step` (sweep cells and single
+  `run_workflow` results), so its 2-3x `sampling_s` is not read as a slow setting.
   `always_rerun` only compares runs that did not follow other jobs: after another job,
   an unchanged node re-running usually means that job evicted ComfyUI's cache, and
   is reported apart as `rerun_after_other_jobs`. `sweep.freeze=<node id>` runs only
