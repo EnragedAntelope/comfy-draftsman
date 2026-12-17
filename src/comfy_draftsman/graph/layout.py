@@ -300,34 +300,43 @@ def nudge_overlaps(
     wf: Workflow, gap: float = 20.0, max_passes: int = 12, object_info: dict[str, Any] | None = None
 ) -> list[int]:
     """Smallest fix for a hand-made layout: of each overlapping pair, move the
-    newer (higher id) node right or down - whichever is the shorter move that
-    lands clear of every other node (else the shorter one). Nodes just added
-    make way for the user's placed ones, so one new node can't push a whole
-    hand-arranged column along. Returns the moved ids."""
+    newer (higher id) node right or down - whichever is the shorter move to a
+    spot clear of every other node, nodes moved earlier included. Nodes just
+    added make way for the user's placed ones, so one new node can't push a
+    whole hand-arranged column along. Returns the moved ids."""
     moved: set[int] = set()
+    boxes = {n.id: visible_box(n, object_info) for n in wf.nodes.values()}  # refreshed on each move
 
     def hits(box: tuple[float, float, float, float], skip: int) -> list[tuple[int, tuple[float, float, float, float]]]:
-        return [(nid, b) for nid, b in ((n.id, visible_box(n, object_info)) for n in wf.nodes.values())
+        return [(nid, b) for nid, b in boxes.items()
                 if nid != skip and box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3]]
+
+    def slide(box: tuple[float, float, float, float], skip: int, axis: int) -> float:
+        """Distance along ``axis`` (0 right, 1 down) to the first clear spot: each
+        step passes every box it hits, so it ends within one step per node."""
+        shift = 0.0
+        for _ in range(len(wf.nodes) + 1):
+            d = (shift, 0.0) if axis == 0 else (0.0, shift)
+            blocking = hits((box[0] + d[0], box[1] + d[1], box[2] + d[0], box[3] + d[1]), skip)
+            if not blocking:
+                break
+            shift = max(b[2 + axis] for _, b in blocking) + gap - box[axis]
+        return shift
 
     for _ in range(max_passes):
         changed = False
         for node in sorted(wf.nodes.values(), key=lambda n: n.id):
-            box = visible_box(node, object_info)
+            box = boxes[node.id]
             # only older nodes push this one (an older node never moves for a newer one)
-            blockers = [b for nid, b in hits(box, node.id) if nid < node.id]
-            if not blockers:
+            if not any(nid < node.id for nid, _ in hits(box, node.id)):
                 continue
-            dx = max(b[2] for b in blockers) + gap - box[0]
-            dy = max(b[3] for b in blockers) + gap - box[1]
-            options = sorted(((dx, 0.0), (0.0, dy)), key=lambda m: m[0] + m[1])
-            mx, my = next(
-                (m for m in options
-                 if not hits((box[0] + m[0], box[1] + m[1], box[2] + m[0], box[3] + m[1]), node.id)),
-                options[0],
-            )
+            # a one-step move could land on a third node and need another pass;
+            # dense graphs ran out of passes and left moved nodes overlapping
+            dx, dy = slide(box, node.id, 0), slide(box, node.id, 1)
+            mx, my = (dx, 0.0) if dx <= dy else (0.0, dy)
             node.pos[0] += mx
             node.pos[1] += my
+            boxes[node.id] = (box[0] + mx, box[1] + my, box[2] + mx, box[3] + my)
             moved.add(node.id)
             changed = True
         if not changed:

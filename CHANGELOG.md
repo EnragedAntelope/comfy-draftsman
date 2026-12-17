@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.25.24 - nudge and sweep timing feedback
+
+### Fixed
+
+- `organize_workflow(layout="nudge")` moves each node to a spot clear of every
+  other node, nodes it moved earlier included. A move one step past its blockers
+  could land on a third node, and dense graphs ran out of passes with moved nodes
+  still overlapping; a second call was needed to clear them.
+
+### Added
+
+- Sweep runs whose sampler calls the model 2-3 times per step (`seeds_2`, `heun`,
+  `dpmpp_sde`, `dpm_2`, ...) carry `passes_per_step`, and the timing note says
+  their `sampling_s` is that multiple of a one-pass sampler's, not slowness.
+
 ## 0.25.23 - subgraph widget and dropdown feedback
 
 ### Fixed
