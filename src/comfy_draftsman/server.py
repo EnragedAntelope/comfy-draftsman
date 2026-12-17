@@ -2118,6 +2118,8 @@ def _copy_nodes(wf: Workflow, op: dict[str, Any], refs: dict[str, int], touched:
 
 # common misnamings, renamed only when the op takes the real key and not the alias
 _KEY_ALIASES = {"name": "input", "from_slot": "from_output"}
+# widget ops only: disconnect's `input` is a socket, not a widget
+_WIDGET_OP_ALIASES = {"widget": "input"}
 
 
 def _alias_keys(op: Any) -> Any:
@@ -2125,7 +2127,8 @@ def _alias_keys(op: Any) -> Any:
         return op
     required, optional = _OP_SPECS[op["op"]]
     out = dict(op)
-    for alias, real in _KEY_ALIASES.items():
+    aliases = {**_KEY_ALIASES, **(_WIDGET_OP_ALIASES if "widget" in op["op"] else {})}
+    for alias, real in aliases.items():
         if alias in out and real not in out and real in required | optional and alias not in required | optional:
             out[real] = out.pop(alias)
     return out
@@ -3151,6 +3154,29 @@ def _always_rerun(history: list[tuple[dict[str, Any], set[str], bool]], shared: 
     return list(found.values())
 
 
+# model calls per step, read from ComfyUI's k_diffusion samplers (every other core
+# sampler makes one); heunpp2 makes 3 on all but its last two steps
+_PASSES_PER_STEP = {
+    "heun": 2, "heunpp2": 3, "exp_heun_2_x0": 2, "exp_heun_2_x0_sde": 2, "dpm_2": 2,
+    "dpm_2_ancestral": 2, "dpmpp_2s_ancestral": 2, "dpmpp_2s_ancestral_cfg_pp": 2,
+    "dpmpp_sde": 2, "dpmpp_sde_gpu": 2, "seeds_2": 2, "seeds_3": 3, "sa_solver_pece": 2,
+}
+_PASSES_NOTE = (
+    "passes_per_step names samplers that call the model 2-3 times a step, so their "
+    "sampling_s is that multiple of a one-pass sampler's, not slowness"
+)
+
+
+def _multi_pass_samplers(api: dict[str, Any], executed: set[str]) -> dict[str, int]:
+    """Samplers in the run that call the model more than once per step, so their
+    sampling_s is that many times a one-pass sampler's at the same steps."""
+    return {
+        name: _PASSES_PER_STEP[name]
+        for nid, node in api.items() if nid in executed
+        if isinstance(name := node.get("inputs", {}).get("sampler_name"), str) and name in _PASSES_PER_STEP
+    }
+
+
 # one node over this many seconds is almost always a first-run load or compile
 _FIRST_RUN_S = 120.0
 _FIRST_RUN_NOTE = (
@@ -3423,6 +3449,9 @@ async def _run_sweep(
             entry.update(status=res["status"], elapsed_s=res.get("elapsed_s"), prompt_id=res.get("prompt_id"))
             if res.get("sampling_s") is not None:
                 entry["sampling_s"] = res["sampling_s"]
+                ran_ids = set(res.get("ran_nodes") or []) or _api_executed(run_api, object_info)
+                if multi := _multi_pass_samplers(run_api, ran_ids):
+                    entry["passes_per_step"] = multi
             if res.get("node_s"):
                 entry["node_s"] = dict(list(res["node_s"].items())[:3])
             if data := res.get("data_outputs"):
@@ -3520,6 +3549,7 @@ async def _run_sweep(
         out["timing_note"] = (
             "sampling_s = sampler/detailer step time x steps, without model loads; compare "
             "runs by it. node_s = each slow node's own run time (loads land on the node that loads)"
+            + (f"; {_PASSES_NOTE}" if any("passes_per_step" in r for r in runs) else "")
             + (" - other jobs shared the queue, so elapsed_s includes model swaps"
                if any(r.get("shared_queue") for r in runs) else "")
         )
@@ -3824,6 +3854,11 @@ async def run_workflow(
         return {"status": "rejected", "error": str(e), "node_errors": e.node_errors}
     _record_submission(result["prompt_id"], workflow_id)
     result.update(warn)
+    if result.get("sampling_s") is not None:
+        ran_ids = set(result.get("ran_nodes") or []) or _api_executed(api, object_info)
+        if multi := _multi_pass_samplers(api, ran_ids):
+            result["passes_per_step"] = multi
+            result["passes_note"] = _PASSES_NOTE
     if _sampling_cached(result, api, object_info) and "elapsed_s" in result:
         result["elapsed_note"] = "sampling was reused from ComfyUI's cache - elapsed_s excludes it"
     if any(s >= _FIRST_RUN_S for s in (result.get("node_s") or {}).values()):

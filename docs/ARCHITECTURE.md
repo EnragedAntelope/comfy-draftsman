@@ -812,6 +812,10 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   detailer pass per face) starts a new segment. `node_s` gives each run's slowest
   nodes from the websocket `executing` start times (a node runs until the next one
   starts), so a face pass or a model load is visible per node.
+  A run whose sampler calls the model more than once per step (heun, dpm_2,
+  dpmpp_sde, seeds_2/3 ... `server._PASSES_PER_STEP`, read from ComfyUI's
+  k_diffusion samplers) carries `passes_per_step` (sweep cells and single
+  `run_workflow` results), so its 2-3x `sampling_s` is not read as a slow setting.
   `always_rerun` only compares runs that did not follow other jobs: after another job,
   an unchanged node re-running usually means that job evicted ComfyUI's cache, and
   is reported apart as `rerun_after_other_jobs`. `sweep.freeze=<node id>` runs only
@@ -1008,6 +1012,10 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - **A collapsed node shows only its title pill**, above `pos` (pos.y - 30), so the
   overlap lint, `resolve_overlaps` and `nudge_overlaps` (all through
   `layout.visible_box`) ignore its expanded `size`.
+- **`nudge_overlaps` slides each move to a clear spot.** A one-step move past the
+  blockers could land on a third node and wait for the next pass; dense graphs ran
+  out of passes and left moved nodes overlapping. Each move now slides right or
+  down past every box it hits (at most one step per node) and takes the shorter.
 - **A LoRA trained on another variant of its model is the commonest "bad LoRA".**
   A Base-trained character LoRA on MOSS SFT gave soft, cartoony faces. `validate_workflow`
   reads each live LoRA's `ss_base_model_version` (`/view_metadata/loras`) and warns
