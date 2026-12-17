@@ -2118,6 +2118,8 @@ def _copy_nodes(wf: Workflow, op: dict[str, Any], refs: dict[str, int], touched:
 
 # common misnamings, renamed only when the op takes the real key and not the alias
 _KEY_ALIASES = {"name": "input", "from_slot": "from_output"}
+# widget ops only: disconnect's `input` is a socket, not a widget
+_WIDGET_OP_ALIASES = {"widget": "input"}
 
 
 def _alias_keys(op: Any) -> Any:
@@ -2125,7 +2127,8 @@ def _alias_keys(op: Any) -> Any:
         return op
     required, optional = _OP_SPECS[op["op"]]
     out = dict(op)
-    for alias, real in _KEY_ALIASES.items():
+    aliases = {**_KEY_ALIASES, **(_WIDGET_OP_ALIASES if "widget" in op["op"] else {})}
+    for alias, real in aliases.items():
         if alias in out and real not in out and real in required | optional and alias not in required | optional:
             out[real] = out.pop(alias)
     return out

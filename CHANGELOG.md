@@ -15,6 +15,9 @@
   per step (`seeds_2`, `heun`, `dpmpp_sde`, `dpm_2`, ...) carry `passes_per_step`,
   with a note that their `sampling_s` is that multiple of a one-pass sampler's,
   not slowness.
+- `set_widget`, `replace_in_widget` and `set_widget_in_definition` take `widget`
+  as another name for `input` (an explicit `input` wins). Before, a sweep variant
+  written with `widget` came back `invalid`.
 
 ## 0.25.23 - subgraph widget and dropdown feedback
 

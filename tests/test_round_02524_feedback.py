@@ -69,6 +69,15 @@ def test_multi_pass_samplers_are_named_only_when_they_ran():
     assert server._multi_pass_samplers(api, {"2"}) == {}
 
 
+def test_widget_is_an_alias_for_input_on_widget_ops_only():
+    for kind in ("set_widget", "replace_in_widget", "set_widget_in_definition"):
+        assert server._alias_keys({"op": kind, "widget": "steps"}) == {"op": kind, "input": "steps"}
+    # disconnect's input is a socket; and an explicit input wins over the alias
+    assert server._alias_keys({"op": "disconnect", "widget": "x"}) == {"op": "disconnect", "widget": "x"}
+    op = {"op": "set_widget", "input": "a", "widget": "b"}
+    assert server._alias_keys(op) == op
+
+
 async def test_run_and_sweep_name_a_two_pass_sampler(server_state):  # noqa: F811
     server_state._State.client = _TimedClient()
     try:
@@ -82,7 +91,7 @@ async def test_run_and_sweep_name_a_two_pass_sampler(server_state):  # noqa: F81
         sweep = await server.run_workflow(
             wf_id, allow_invalid=True, return_preview=False,
             sweep={"variants": [{"label": label, "ops": [
-                {"op": "set_widget", "node_id": node.id, "input": "sampler_name", "value": value}]}
+                {"op": "set_widget", "node_id": node.id, "widget": "sampler_name", "value": value}]}
                 for label, value in (("s", "seeds_2"), ("e", "euler"))]},
         )
         sweep = sweep[0] if isinstance(sweep, list) else sweep
