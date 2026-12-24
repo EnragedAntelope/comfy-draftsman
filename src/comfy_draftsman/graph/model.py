@@ -180,12 +180,39 @@ MODE_MUTE = 2
 MODE_BYPASS = 4
 
 
+#: What the user set in the editor and draftsman has no use for, carried through a
+#: round trip: a renamed slot, a node shown boxed or with its advanced widgets open.
+#: An allowlist on purpose: `widgets_values_named` must NOT survive an edit, since
+#: the browser can prefer it over the widgets_values draftsman just changed.
+_SLOT_KEYS = ("label", "shape", "dir", "color_on", "color_off")
+_NODE_KEYS = ("shape", "boxcolor", "showAdvanced")
+
+
+def _kept(raw: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {k: raw[k] for k in keys if raw.get(k) is not None}
+
+
+def _definition_links(links: list[Any], previous: list[Any]) -> list[Any]:
+    """Links as a subgraph DEFINITION stores them: objects. The browser reads the
+    array form only in a version 0.4 root graph; inside a definition it leaves every
+    link without an id, so the subgraph opens unwired. ``previous`` supplies what an
+    array can't hold (the reroute a link runs through)."""
+    old = {ln["id"]: ln for ln in previous if isinstance(ln, dict) and "id" in ln}
+    names = ("id", "origin_id", "origin_slot", "target_id", "target_slot", "type")
+    return [
+        {**old.get(ln[0], {}), **dict(zip(names, ln, strict=False))}
+        if isinstance(ln, list | tuple) and ln else ln
+        for ln in links
+    ]
+
+
 @dataclass
 class InputSlot:
     name: str
     type: str
     link: int | None = None
     widget_name: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)  # see _SLOT_KEYS
 
 
 @dataclass
@@ -199,6 +226,7 @@ class OutputSlot:
     # every round-trip of a workflow using primitives - including the bundled
     # SDXL template, whose primitives drive steps/end_at_step/text.
     widget_name: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)  # see _SLOT_KEYS
 
 
 @dataclass
@@ -237,6 +265,7 @@ class Node:
     widgets_values: Any = field(default_factory=list)
     inputs: list[InputSlot] = field(default_factory=list)
     outputs: list[OutputSlot] = field(default_factory=list)
+    extra: dict[str, Any] = field(default_factory=dict)  # see _NODE_KEYS
 
     def input_by_name(self, name: str) -> InputSlot | None:
         for slot in self.inputs:
@@ -319,6 +348,10 @@ class Workflow:
         wf.extra = _as_dict(data.get("extra"))
         wf.config = _as_dict(data.get("config"))
         wf.definitions = _as_dict(data.get("definitions"))
+        for definition in wf.subgraph_defs().values():
+            # heals files draftsman wrote with array links in here (before 0.25.25)
+            if isinstance(definition.get("links"), list):
+                definition["links"] = _definition_links(definition["links"], [])
         # preserve an existing valid workflow uuid if the source has one;
         # otherwise keep the freshly minted one from __init__
         existing_id = data.get("id") or wf.extra.get("workflow_id")
@@ -350,6 +383,7 @@ class Workflow:
                 flags=_as_dict(raw.get("flags")),
                 properties=_as_dict(raw.get("properties")),
                 widgets_values=raw.get("widgets_values", []),
+                extra=_kept(raw, _NODE_KEYS),
             )
             for i in raw.get("inputs", []) or []:
                 node.inputs.append(
@@ -358,6 +392,7 @@ class Workflow:
                         type=str(i.get("type", "*")),
                         link=i.get("link"),
                         widget_name=(i.get("widget") or {}).get("name"),
+                        extra=_kept(i, _SLOT_KEYS),
                     )
                 )
             for idx, o in enumerate(raw.get("outputs", []) or []):
@@ -369,10 +404,13 @@ class Workflow:
                         links=list(links),
                         slot_index=o.get("slot_index", idx),
                         widget_name=(o.get("widget") or {}).get("name"),
+                        extra=_kept(o, _SLOT_KEYS),
                     )
                 )
             wf.nodes[node.id] = node
         for raw_link in data.get("links", []) or []:
+            if not raw_link:
+                continue  # old litegraph files hold null for a deleted link
             if isinstance(raw_link, dict):  # schema 1.0 style
                 link = Link(
                     id=raw_link["id"],
@@ -497,7 +535,7 @@ class Workflow:
                 # only real connections are excluded from widgets; a literal
                 # list-valued widget (rare, but legal) is kept, not dropped
                 named = {
-                    k: v
+                    k: w.unwrap_value(v)
                     for k, v in entry.get("inputs", {}).items()
                     if not cls._is_api_connection(v, node_ids)
                 }
@@ -699,6 +737,11 @@ class Workflow:
         origin = self.nodes[origin_id]
         target = self.nodes[target_id]
         if isinstance(origin_out, int):
+            if not 0 <= origin_out < len(origin.outputs):
+                raise ValueError(
+                    f"node {origin_id} ({origin.type}) has no output {origin_out}; "
+                    f"available: {[f'{i}: {o.name}' for i, o in enumerate(origin.outputs)]}"
+                )
             out_index = origin_out
         else:
             found = next(
@@ -1227,7 +1270,7 @@ class Workflow:
         ui = wf.to_ui()
         definition = defs[def_id]
         definition["nodes"] = ui["nodes"]
-        definition["links"] = ui["links"]
+        definition["links"] = _definition_links(ui["links"], definition.get("links") or [])
         # preserve existing name, inputs, outputs — do not overwrite
 
 
@@ -1250,6 +1293,7 @@ class Workflow:
                         "type": s.type,
                         "link": s.link,
                         **({"widget": {"name": s.widget_name}} if s.widget_name else {}),
+                        **s.extra,
                     }
                     for s in node.inputs
                 ],
@@ -1260,11 +1304,13 @@ class Workflow:
                         "links": list(s.links),
                         **({"slot_index": s.slot_index} if s.slot_index is not None else {}),
                         **({"widget": {"name": s.widget_name}} if s.widget_name else {}),
+                        **s.extra,
                     }
                     for s in node.outputs
                 ],
                 "properties": node.properties,
                 "widgets_values": node.widgets_values,
+                **node.extra,
             }
             if node.title is not None:
                 raw["title"] = node.title
@@ -1312,10 +1358,18 @@ class Workflow:
         resolved = self._resolve_link_origins()
         now = datetime.now()
         primitive_values = {
-            n.id: (n.widgets_values[0] if n.widgets_values else None)
+            n.id: (n.widgets_values[0] if isinstance(n.widgets_values, list) and n.widgets_values else None)
             for n in self.nodes.values()
             if n.type == "PrimitiveNode"
         }
+
+        def widget_value(value: Any) -> Any:
+            if isinstance(value, str):
+                return _substitute_filename_tokens(value, now)
+            # the frontend wraps array widget values so /prompt can't read them
+            # as a [node_id, slot] link
+            return {"__value__": value} if isinstance(value, list) else value
+
         api: dict[str, Any] = {}
         for node in self.nodes.values():
             if node.type in VIRTUAL_TYPES or node.mode in (MODE_MUTE, MODE_BYPASS):
@@ -1350,12 +1404,7 @@ class Workflow:
                     **{n: v for n, v in zip(names, node.widgets_values, strict=True) if n in declared},
                 }
             inputs: dict[str, Any] = {
-                # the frontend wraps array widget values so /prompt can't read
-                # them as a [node_id, slot] link
-                k: (
-                    _substitute_filename_tokens(v, now) if isinstance(v, str)
-                    else {"__value__": v} if isinstance(v, list) else v
-                )
+                k: widget_value(v)
                 for k, v in named_widgets.items()
                 if not k.endswith(w.SYNTHETIC_SUFFIXES)
             }
@@ -1372,8 +1421,10 @@ class Workflow:
                 # key would drop the input without erroring
                 key = w.autogrow_api_key(schema, slot.name) or slot.name
                 if origin_id in primitive_values:
-                    inputs[key] = primitive_values[origin_id]
-                else:
+                    inputs[key] = widget_value(primitive_values[origin_id])
+                elif self.nodes[origin_id].mode != MODE_MUTE:
+                    # a muted source is left out, as the browser does: an optional input
+                    # runs empty, a widget input keeps its own value
                     inputs[key] = [str(origin_id), origin_slot]
             api[str(node.id)] = {"class_type": node.type, "inputs": inputs}
         return api

@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DEFAULT_COMFYUI_URL = "http://127.0.0.1:8188"
 REGISTRY_URL = "https://api.comfy.org"
+
+
+def _default_url() -> str:
+    url = os.environ.get("COMFYUI_URL", DEFAULT_COMFYUI_URL).strip().rstrip("/")
+    return url if "://" in url else f"http://{url}"
 
 
 def _default_session_dir() -> Path:
@@ -37,7 +43,7 @@ def _default_mount_dir() -> Path | None:
 class Config:
     """Runtime configuration, resolved once at server start."""
 
-    comfyui_url: str = field(default_factory=lambda: os.environ.get("COMFYUI_URL", DEFAULT_COMFYUI_URL).rstrip("/"))
+    comfyui_url: str = field(default_factory=_default_url)
     registry_url: str = field(default_factory=lambda: os.environ.get("COMFY_REGISTRY_URL", REGISTRY_URL).rstrip("/"))
     session_dir: Path = field(default_factory=_default_session_dir)
     learned_dir: Path = field(default_factory=_default_learned_dir)
@@ -53,6 +59,11 @@ class Config:
         default_factory=lambda: os.environ.get("DRAFTSMAN_ELICITATION", "on").lower()
         not in ("off", "0", "false", "no")
     )
+
+    @property
+    def display_url(self) -> str:
+        """comfyui_url without user:password@ - every tool result goes to the model."""
+        return re.sub(r"(?<=://)[^/]*@", "", self.comfyui_url)
 
 
 def load_config() -> Config:

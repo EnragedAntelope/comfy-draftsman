@@ -53,6 +53,19 @@ class RegistryClient:
             ) from e
 
     @staticmethod
+    def _body(response: httpx.Response) -> Any:
+        """The JSON answer. An error status or a non-JSON page (rate limit, outage,
+        captive portal) counts as unavailable, so callers keep their local results."""
+        try:
+            response.raise_for_status()
+            return response.json()
+        except (httpx.HTTPStatusError, ValueError) as e:
+            raise RegistryUnavailableError(
+                f"the Comfy Registry answered HTTP {response.status_code} without usable "
+                "data. Try again later; everything else in draftsman works without it."
+            ) from e
+
+    @staticmethod
     def _pack_info(data: dict[str, Any]) -> dict[str, Any]:
         pack_id = data.get("id", "")
         return {
@@ -73,8 +86,7 @@ class RegistryClient:
         response = await self._get(f"/comfy-nodes/{quote(class_type, safe='')}/node")
         if response.status_code == 404:
             return None
-        response.raise_for_status()
-        return self._pack_info(response.json())
+        return self._pack_info(self._body(response))
 
     async def resolve_node_classes(self, class_types: list[str]) -> dict[str, Any]:
         """Resolve many class names at once. Lookups run concurrently (bounded):
@@ -106,10 +118,9 @@ class RegistryClient:
             self._get("/nodes/search", params={"search": query, "limit": limit}),
             self._get("/nodes/search", params={"comfy_node_search": "".join(query.split()), "limit": 5}),
         )
-        text.raise_for_status()
-        packs = [self._pack_info(n) for n in text.json().get("nodes") or []]
+        packs = [self._pack_info(n) for n in self._body(text).get("nodes") or []]
         if by_node.status_code == 200:
-            body = by_node.json()
+            body = self._body(by_node)
             seen = {p["pack_id"] for p in packs}
             # a generic word ("video") is in hundreds of packs' nodes, in no useful order
             if (body.get("total") or 0) <= 20:

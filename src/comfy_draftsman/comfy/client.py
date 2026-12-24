@@ -19,6 +19,7 @@ import itertools
 import json
 import time
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import quote
 
@@ -50,9 +51,16 @@ class ComfyConnectionError(Exception):
 class ComfyClient:
     def __init__(self, config: Config):
         self._config = config
-        self.base_url = config.comfyui_url
+        # credentials in COMFYUI_URL go into the auth header, not into base_url: that
+        # one ends up in error messages, and those go to the model
+        self.base_url = config.display_url
+        url = httpx.URL(config.comfyui_url)
         self.client_id = uuid.uuid4().hex
-        self._http = httpx.AsyncClient(base_url=self.base_url, timeout=config.request_timeout)
+        self._http = httpx.AsyncClient(
+            base_url=self.base_url,
+            auth=(url.username, url.password) if url.username else None,
+            timeout=config.request_timeout,
+        )
         self._object_info: dict[str, Any] | None = None
         self.object_info_at = float("-inf")  # time.monotonic() of the last full read
 
@@ -68,11 +76,14 @@ class ComfyClient:
         try:
             return await self._http.request(method, path, **kwargs)
         except httpx.RequestError as e:
-            raise ComfyConnectionError(
-                f"can't reach ComfyUI at {self.base_url}: {type(e).__name__}. "
-                "Is ComfyUI running and is COMFYUI_URL correct? A remote instance "
-                "must be started with --listen and reachable from this host."
-            ) from e
+            raise self._unreachable(e) from e
+
+    def _unreachable(self, e: Exception) -> ComfyConnectionError:
+        return ComfyConnectionError(
+            f"can't reach ComfyUI at {self.base_url}: {type(e).__name__}. "
+            "Is ComfyUI running and is COMFYUI_URL correct? A remote instance "
+            "must be started with --listen and reachable from this host."
+        )
 
     async def _get_json(self, path: str) -> Any:
         response = await self._send("GET", path)
@@ -131,7 +142,7 @@ class ComfyClient:
         clean = name.replace("\\", "/")
         if clean.startswith("/") or ".." in clean.split("/"):
             raise ValueError(f"invalid template name: {name!r}")
-        return await self._get_json(f"/templates/{name}.json")
+        return await self._get_json(f"/templates/{quote(name)}.json")
 
     async def queue_prompt(
         self,
@@ -166,8 +177,10 @@ class ComfyClient:
     async def get_queue(self) -> dict[str, Any]:
         return await self._get_json("/queue")
 
-    async def interrupt(self) -> None:
-        response = await self._send("POST", "/interrupt")
+    async def interrupt(self, prompt_id: str) -> None:
+        """Stop this prompt if it is the one running; ComfyUI ignores the call when
+        another job has started since (an old ComfyUI ignores the id instead)."""
+        response = await self._send("POST", "/interrupt", json={"prompt_id": prompt_id})
         response.raise_for_status()
 
     async def clear_queue(self) -> None:
@@ -230,7 +243,7 @@ class ComfyClient:
         clean = name.replace("\\", "/").strip("/")
         if not clean or ".." in clean.split("/"):
             raise ValueError(f"invalid workflow name: {name!r}")
-        filename = clean if clean.endswith(".json") else f"{clean}.json"
+        filename = clean if clean.lower().endswith(".json") else f"{clean}.json"
         return f"workflows/{filename}"
 
     async def list_userdata_workflows(self) -> list[str]:
@@ -299,7 +312,7 @@ class ComfyClient:
 
     #: output keys holding {filename, subfolder, type} FILE refs - the only ones
     #: /view can fetch and _relocate_outputs can move.
-    FILE_OUTPUT_KEYS = ("images", "gifs", "videos", "audio")
+    FILE_OUTPUT_KEYS = ("images", "gifs", "videos", "audio", "3d")
 
     #: non-file keys that carry no information for the caller: `animated` is a
     #: per-image bool list the frontend uses to pick a player.
@@ -375,9 +388,12 @@ class ComfyClient:
         refs. Non-file return values go through _collect_data_outputs."""
         outputs: list[dict[str, Any]] = []
         for node_id, node_output in (history.get("outputs") or {}).items():
+            if not isinstance(node_output, dict):
+                continue
             for key in ComfyClient.FILE_OUTPUT_KEYS:
-                for item in node_output.get(key, []) or []:
-                    outputs.append({**item, "node_id": node_id, "kind": key})
+                for item in node_output.get(key) or []:
+                    if isinstance(item, dict):
+                        outputs.append({**item, "node_id": node_id, "kind": key})
         return outputs
 
     @staticmethod
@@ -445,9 +461,22 @@ class ComfyClient:
         return collected
 
     def _ws_url(self, client_id: str | None = None) -> str:
-        scheme = "wss" if self.base_url.startswith("https") else "ws"
-        host = self.base_url.split("://", 1)[1]
-        return f"{scheme}://{host}/ws?clientId={client_id or self.client_id}"
+        scheme, host = self._config.comfyui_url.split("://", 1)
+        ws = "wss" if scheme == "https" else "ws"
+        return f"{ws}://{host}/ws?clientId={client_id or self.client_id}"
+
+    @contextlib.asynccontextmanager
+    async def _event_stream(self, client_id: str) -> AsyncIterator[Any]:
+        """The /ws socket, with a failure to connect reported like any other request."""
+        connection = websockets.connect(self._ws_url(client_id), max_size=32 * 1024 * 1024)
+        try:
+            ws = await connection.__aenter__()
+        except (OSError, websockets.WebSocketException) as e:
+            raise self._unreachable(e) from e
+        try:
+            yield ws
+        finally:
+            await connection.__aexit__(None, None, None)
 
     async def run_and_wait(
         self,
@@ -464,7 +493,7 @@ class ComfyClient:
         # a fresh clientId per run: ComfyUI's handler for a closing socket pops its
         # sid, so a back-to-back reconnect under the same id loses every event
         sid = uuid.uuid4().hex
-        async with websockets.connect(self._ws_url(sid), max_size=32 * 1024 * 1024) as ws:
+        async with self._event_stream(sid) as ws:
             queued = await self.queue_prompt(api_prompt, extra_data=extra_data, front=front, client_id=sid)
             prompt_id = queued["prompt_id"]
             # ComfyUI accepts a prompt (HTTP 200 + prompt_id) yet still returns
@@ -506,6 +535,15 @@ class ComfyClient:
                             break
             except TimeoutError:
                 timed_out = True
+            except websockets.ConnectionClosed:
+                return {
+                    "status": "disconnected",
+                    "prompt_id": prompt_id,
+                    "hint": "ComfyUI closed the event stream while the job was queued or "
+                            "running. If ComfyUI is still up the job goes on: poll "
+                            "get_run_status(prompt_id=...). If it restarted or crashed, the "
+                            "job is gone - check its console before running again.",
+                }
             finished_at = time.monotonic()
             if timed_out:
                 return {
@@ -527,7 +565,7 @@ class ComfyClient:
                 outputs
                 or data_outputs
                 or error
-                or history.get("status", {}).get("completed") is False
+                or (history.get("status") or {}).get("completed") is False
             ):
                 break
             if attempt < 4:
