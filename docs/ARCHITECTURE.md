@@ -860,13 +860,21 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - **Model files are matched by file name across subfolders.** Templates name files
   bare; `validate.listed_spelling` points a value at the one listed file with that
   name in a file combo (two in different folders: no guess), so `create_workflow`
-  (`_resolve_subfolder_files`, reported as `model_paths_resolved`) and `set_widget`
-  both land on the installed path.
+  and `import_workflow` (`_resolve_subfolder_files`, reported as
+  `model_paths_resolved`) and `set_widget` all land on the installed path.
+- **A name-alike must be the same model family.** `validate._name_alikes` offers only
+  files sharing the first word of the name and not detected as another family; names
+  within one vendor differ by a word that decides what the model does.
 - **`layout.min_height` mirrors LiteGraph's `computeSize`** (20 px per slot row, 24 per
   widget, 58 per multiline box), since the editor grows a node to it on load whatever
   size was saved. Packs whose JS adds widgets are listed in `_JS_MIN_H`, measured in
   the editor. Pack nodes count at most `MAX_WIDGET_ROWS` widgets: one that declares
   dozens usually hides them, and counting them made false overlaps in saved graphs.
+- **A title sets a node's minimum width.** The editor widens every node but a Reroute to
+  its title on load. `layout.title_width` estimates it from the title's length: at the
+  measured average for layout, where the gutter absorbs the spread, and at the narrow end
+  in `visible_box`, since the average reported overlaps in saved graphs that had none.
+  `annotate` therefore titles nodes before it lays them out.
 - **LoadImage takes paths its combo never lists.** The `image` combo holds only
   the input folder's root, but LoadImage's `VALIDATE_INPUTS` makes ComfyUI skip
   the combo check and test `exists_annotated_filepath` instead, which accepts

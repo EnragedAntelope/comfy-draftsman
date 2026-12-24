@@ -16,7 +16,7 @@ import re
 from typing import Any
 
 from . import widgets as w
-from .model import VIRTUAL_TYPES, Node, Workflow
+from .model import REROUTE_TYPE, VIRTUAL_TYPES, Node, Workflow
 
 X_GUTTER = 90.0
 Y_GAP = 40.0
@@ -97,12 +97,24 @@ def min_height(node: Node, object_info: dict[str, Any]) -> float:
     return max(height, _JS_MIN_H.get(node.type, 0.0))
 
 
+def title_width(node: Node, object_info: dict[str, Any], per_char: float = 7.0) -> float:
+    """The width the editor grows this node to on load so its title fits (48px
+    plus the text, 7px a character on average, measured in the live editor). 0 for a
+    Reroute (no title bar) and for classes only a pack's JS knows, which draw
+    themselves (an rgthree Label's title is its text)."""
+    schema = object_info.get(node.type)
+    if node.type == REROUTE_TYPE or (schema is None and node.type not in VIRTUAL_TYPES):
+        return 0.0
+    title = node.title or (schema or {}).get("display_name") or ""
+    return 48.0 + per_char * len(title) if title else 0.0
+
+
 def fit_size(node: Node, object_info: dict[str, Any]) -> list[float]:
     """The estimate as a MINIMUM, like the frontend's computeSize: a size the
     editor saved (a pack's tall JS widget, a node the user enlarged) is real,
     and shrinking it to the estimate makes the next node in the column overlap."""
     est = estimate_size(node.type, object_info, _node_widget_count(node))
-    est = (est[0], max(est[1], min_height(node, object_info)))
+    est = (max(est[0], title_width(node, object_info)), max(est[1], min_height(node, object_info)))
     stored = node.size if isinstance(node.size, list | tuple) and len(node.size) >= 2 else []
     return [
         max(float(e), float(stored[i]) if i < len(stored) and isinstance(stored[i], int | float) else 0.0)
@@ -285,15 +297,19 @@ def visible_box(n: Node, object_info: dict[str, Any] | None = None) -> tuple[flo
     """What the canvas draws: a collapsed node keeps its expanded ``size`` but
     shows only its title pill, which sits ABOVE ``pos`` (LiteGraph draws the
     title bar at pos.y - 30) and is about as wide as its title text. With
-    ``object_info``, a node saved shorter than the editor draws it counts at its
-    drawn height."""
+    ``object_info``, a node saved smaller than the editor draws it counts at its
+    drawn size."""
     x, y = n.pos[0], n.pos[1]
     if n.flags.get("collapsed"):
         # ponytail: ~8px per title character, not a font measurement
         width = min(n.size[0], 8.0 * len(n.title or n.type) + 40.0)
         return (x, y - 30.0, x + width, y)
-    height = max(n.size[1], min_height(n, object_info)) if object_info else n.size[1]
-    return (x, y, x + n.size[0], y + height)
+    if not object_info:
+        return (x, y, x + n.size[0], y + n.size[1])
+    # narrow estimate: a saved node often already fits its title exactly, and the
+    # average would call it too wide and report an overlap that isn't there
+    width = max(n.size[0], title_width(n, object_info, per_char=6.5))
+    return (x, y, x + width, y + max(n.size[1], min_height(n, object_info)))
 
 
 def nudge_overlaps(

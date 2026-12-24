@@ -1193,8 +1193,8 @@ async def create_workflow(title: str, template: str = "") -> dict[str, Any]:
 
 
 def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[str]:
-    """Templates name model files bare ('x.safetensors'); point each one at the
-    installed file of that name when exactly one subfolder holds it. Top-level
+    """Templates and shared workflows name model files bare ('x.safetensors') or
+    by their author's folders; point each one at the installed file of that name when exactly one subfolder holds it. Top-level
     nodes and subgraph inner nodes; returns what moved."""
     moved: list[str] = []
 
@@ -1707,6 +1707,7 @@ async def import_workflow(
     if file_path:
         if err := _relative_path_error(file_path, "file_path"):
             return {"error": err}
+        title = title or Path(file_path).stem
         try:
             workflow_json = Path(file_path).expanduser().read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as e:
@@ -1751,9 +1752,16 @@ async def import_workflow(
             "hint": "UI format needs a 'nodes' list with integer ids; API format is "
             "{node_id: {class_type, inputs}}. export_workflow_json shows both shapes",
         }
+    object_info: dict[str, Any] = {}
+    with contextlib.suppress(ComfyConnectionError):  # a UI-format import works offline
+        object_info = await _object_info_for(
+            n.type for n in wf.nodes.values() if n.type not in wf.subgraph_defs())
+    moved = _resolve_subfolder_files(wf, object_info)
     workflow_id = _session().create(wf, title=title or "imported")
     _persist(workflow_id)
     summary = _summary(workflow_id, wf)
+    if moved:
+        summary["model_paths_resolved"] = moved[:_FINDINGS_CAP]
     if "nodes" not in data and (unknown := _unknown_api_inputs(data, await _object_info())):
         summary["unknown_inputs"] = unknown[:_FINDINGS_CAP]
         summary["unknown_inputs_note"] = (
@@ -1764,10 +1772,9 @@ async def import_workflow(
         summary["link_repairs"] = wf.import_notes[:_FINDINGS_CAP]
     # values are read by position, so a node whose schema changed since the save
     # maps them silently wrong - say so now, not at the first failed run
-    with contextlib.suppress(ComfyConnectionError):
+    if object_info:
         drift = [
-            f for f in validate(wf, await _object_info_for(
-                n.type for n in wf.nodes.values() if n.type not in wf.subgraph_defs()))
+            f for f in validate(wf, object_info)
             if f["code"] in ("widget-count-drift", "widget-type-mismatch", "widget-layout-unmapped")
             and f["level"] != "info"
         ]

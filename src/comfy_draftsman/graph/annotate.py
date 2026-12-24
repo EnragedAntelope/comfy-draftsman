@@ -384,6 +384,13 @@ def _prompt_role(wf: Workflow, node: Node) -> str | None:
     return "positive" if any(role == "positive" for role, _ in roles) else None
 
 
+def _short_name(stem: str, limit: int = 32) -> str:
+    """A file name cut to ``limit`` at the end of a word, never inside one."""
+    if len(stem) <= limit:
+        return stem
+    return re.sub(r"[_\-. ]+[^_\-. ]*$", "", stem[: limit + 1])[:limit] or stem[:limit]
+
+
 def _title_nodes(wf: Workflow, object_info: dict[str, Any]) -> int:
     """Role-title prompt/loader nodes. Returns how many titles were written."""
     titled = 0
@@ -421,7 +428,7 @@ def _title_nodes(wf: Workflow, object_info: dict[str, Any]) -> int:
             if filenames:
                 stem = Path(filenames[0].replace("\\", "/")).stem
                 display = schema.get("display_name") or node.type
-                node.title = f"{display}: {stem[:32]}"
+                node.title = f"{display}: {_short_name(stem)}"
                 titled += 1
     return titled
 
@@ -669,6 +676,13 @@ def _paint_knobs(wf: Workflow, object_info: dict[str, Any], stage_of_key: dict[i
 
 def _is_partial_denoise(value: Any) -> bool:
     return isinstance(value, int | float) and not isinstance(value, bool) and value < 1.0
+
+
+# guidance text comes from YAML and from what agents recorded: keep notes typable
+_PLAIN_TEXT = str.maketrans({
+    "\u2014": "-", "\u2013": "-", "\u2026": "...", "\u2192": "->", "\u00a0": " ",
+    "\u201c": '"', "\u201d": '"', "\u2018": "'", "\u2019": "'",
+})
 
 
 def _wrap(text: str, width: int = 58) -> str:
@@ -1057,11 +1071,11 @@ def annotate(
     for nid, src in companion_of.items():
         stage_of_key[nid] = stage_of_key[src]  # displays stay beside their source
     stage_of = {nid: _STAGE_INDEX[key] for nid, key in stage_of_key.items()}
+    titled = _title_nodes(wf, object_info)  # before layout: a title sets a node's minimum width
     # phase 1: lay out
     band_boxes = apply_staged_layout(wf, object_info, stage_of, companion_of=companion_of)
     foreign_parked = _park_foreign_notes(wf, stage_of)
 
-    titled = _title_nodes(wf, object_info)
     painted = _paint_knobs(wf, object_info, {n: "unused" if n in unused else s for n, s in knob_stage.items()})
     notes_added = 0
 
@@ -1108,7 +1122,7 @@ def annotate(
             rendered_lines = sum(1 for line in text.splitlines() if line.strip())
             note_h = 17.0 * rendered_lines + 70.0
             note = wf.add_node("MarkdownNote", title=title)
-            note.widgets_values = [text]
+            note.widgets_values = [text.translate(_PLAIN_TEXT)]
             note.size = [note_w, note_h]
             note.pos = [min_x, min_y - note_h - Y_GAP]
             note.color, note.bgcolor = NOTE_COLOR

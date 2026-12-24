@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import difflib
 import re
+from itertools import islice
 from typing import Any
 
+from ..knowledge import detect_family_from_filename
 from . import widgets as w
 from .model import (
     MODE_BYPASS,
@@ -155,14 +157,23 @@ def _coerces(kind: Any, value: Any) -> bool:
 
 def _name_alikes(value: Any, choices: list[Any], n: int) -> list[str]:
     """difflib matches; for a file list only ones sharing the file name's first
-    word, since a merely similar name is another model (a missing Ideogram UNet
-    once got a krea2 one as its closest)."""
-    close = difflib.get_close_matches(str(value), [str(c) for c in choices], n=max(n, 5), cutoff=0.4)
-    if _looks_like_file_combo(choices):
-        def lead(s: str) -> str:
-            return re.split(r"[_\-. ]", re.split(r"[\\/]", s)[-1].lower(), maxsplit=1)[0]
-        close = [c for c in close if lead(c) == lead(str(value))]
-    return close[:n]
+    word and not known to be another model family, since a merely similar name is
+    another model (a missing Ideogram UNet once got a krea2 one as its closest,
+    a missing H3 image model the H3 video one)."""
+    names = [str(c) for c in choices]
+    if not _looks_like_file_combo(choices):
+        return difflib.get_close_matches(str(value), names, n=n, cutoff=0.4)
+
+    def lead(s: str) -> str:
+        return re.split(r"[_\-. ]", re.split(r"[\\/]", s)[-1].lower(), maxsplit=1)[0]
+
+    same_lead = [c for c in names if lead(c) == lead(str(value))]
+    if not same_lead:
+        return []
+    family = detect_family_from_filename(str(value))[0]
+    close = difflib.get_close_matches(str(value), same_lead, n=len(same_lead), cutoff=0.4)
+    alike = (c for c in close if not family or detect_family_from_filename(c)[0] in (None, family))
+    return list(islice(alike, n))
 
 
 def listed_spelling(
