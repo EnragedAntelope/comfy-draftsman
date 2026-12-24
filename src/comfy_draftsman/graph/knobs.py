@@ -13,7 +13,7 @@ RECOMMENDED value, only what moving the knob trades off:
    widget name, so a per-widget glossary can't express it.
 
 Range/choices in a rendered row always come straight from ``/object_info``
-(via ``comfy.catalog._apply_choices``, the same cap used everywhere else) -
+(via ``comfy.catalog._apply_choices``, capped at ``_ROW_CHOICES``) -
 never invented.
 """
 
@@ -26,7 +26,7 @@ from typing import Any
 
 import yaml
 
-from ..comfy.catalog import MAX_COMBO_CHOICES, _apply_choices
+from ..comfy.catalog import _apply_choices
 from . import widgets as w
 from .model import Node
 
@@ -91,6 +91,7 @@ _PRIMITIVE_EFFECT = "A hand-set value wired into the graph - the node title says
 _UNBOUNDED_RANGE_NAMES = {"seed", "noise_seed"}
 
 _ROW_VALUE_CAP = 60
+_ROW_CHOICES = 6  # the node's own dropdown has the rest
 
 # glossary knobs whose value is text; every other glossary knob is a number
 _TEXT_KNOBS = {"sampler_name", "scheduler", "control_after_generate", "aspect_ratio"}
@@ -150,12 +151,12 @@ def technique_note(class_type: str, distilled: bool = False) -> str | None:
 
 def _clip(value: Any) -> str:
     text = str(value)
-    return text[:_ROW_VALUE_CAP] + "…" if len(text) > _ROW_VALUE_CAP else text
+    return text[:_ROW_VALUE_CAP] + "..." if len(text) > _ROW_VALUE_CAP else text
 
 
 def _range_or_choices(class_type: str, widget_name: str, object_info: dict[str, Any]) -> str:
-    """Human-readable range/choices straight from the live schema, capped the
-    same way get_node_info caps combo lists. Empty string if the schema
+    """Human-readable range/choices straight from the live schema, a few
+    options of a long list. Empty string if the schema
     doesn't declare bounds/choices (free-form) or the widget's range is
     unbounded in practice (seed-like names)."""
     if widget_name in _UNBOUNDED_RANGE_NAMES:
@@ -173,7 +174,7 @@ def _range_or_choices(class_type: str, widget_name: str, object_info: dict[str, 
         opts = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
         if isinstance(kind, list):
             entry: dict[str, Any] = {}
-            _apply_choices(entry, kind, "", MAX_COMBO_CHOICES)
+            _apply_choices(entry, kind, "", _ROW_CHOICES)
             choices = entry["choices"]
             text = ", ".join(str(c) for c in choices)
             hidden = entry.get("choices_truncated", 0) - len(choices)

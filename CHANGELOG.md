@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.25.26 - workflow sharing feedback
+
+### Fixed
+
+- The "closest installed option" for a missing model file never comes from another
+  model family: a missing MiniMax H3 image model got the H3 video model.
+- `import_workflow` points a bare model file name at the one installed file of that
+  name in a subfolder, as templates already did, and lists it in
+  `model_paths_resolved`. Such files were reported as missing.
+- `organize_workflow` leaves room for long node titles. The editor widens a node to
+  fit its title on load, so a loader titled with its file name grew over the next
+  node. The `overlap` lint and `layout="nudge"` count title width too, so a saved
+  workflow can report overlaps it did not before.
+- A loader title shortens a long file name at the end of a word.
+- Knob tables list 6 options of a long dropdown, not 24.
+- Generated notes use plain keyboard characters: no long dashes, curly quotes or
+  ellipsis characters, whether from the shipped guidance or a recorded learning.
+- `import_workflow(file_path=...)` names the workflow after its file, not "imported".
+
 ## 0.25.25 - repo audit
 
 ### Fixed

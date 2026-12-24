@@ -48,7 +48,7 @@ notes:
     Turbo reference: 8 steps, CFG 1.0, euler/simple, denoise 1.0.
     Also known to work well: euler/beta, euler/beta57, er_sde/beta,
     er_sde/beta57. Research your specific weights for the best combo
-    and record_learning what you find. This is a distilled model —
+    and record_learning what you find. This is a distilled model -
     raising CFG above 1.0 degrades it. Increase steps only slightly
     (to ~12) if you want a touch more detail.
 research: >-
