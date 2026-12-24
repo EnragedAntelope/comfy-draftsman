@@ -287,8 +287,8 @@ class QueueClient:
     async def get_queue(self):
         return self.queue
 
-    async def interrupt(self):
-        self.done.append("interrupt")
+    async def interrupt(self, prompt_id):
+        self.done.append(("interrupt", prompt_id))
 
     async def clear_queue(self):
         self.done.append("clear")
@@ -360,8 +360,9 @@ async def test_deleting_an_unqueued_id_is_not_a_destructive_act(monkeypatch, tmp
     trigger a prompt."""
     client = _queue(monkeypatch, tmp_path, pending=["theirs"])
     result = await server.manage_queue("delete", prompt_ids=["ghost"], ctx=FakeCtx(False))
-    assert "done" in result
-    assert client.done == [("delete", ("ghost",))]
+    assert result["done"] == "deleted 0 pending prompt(s)"
+    assert result["not_pending"] == ["ghost"]
+    assert client.done == []
 
 
 async def test_free_and_status_are_never_gated(monkeypatch, tmp_path):

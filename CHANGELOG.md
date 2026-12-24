@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.25.25 - repo audit
+
+### Fixed
+
+- Editing a widget inside a subgraph definition (`set_widget_in_definition` and the
+  other definition ops) no longer breaks the saved file: the definition's links were
+  written in the root graph's array form, which the browser can't read there, so the
+  subgraph opened with nothing wired inside. Importing a file an older version saved
+  this way repairs it; save it again to keep the repair.
+- Renamed inputs and outputs (`label`), slot shapes, and a node's shape, box color
+  and "show advanced" state survive import and save. They were dropped.
+- An input fed by a muted node is left out of the prompt, as the browser does. An
+  optional one now runs with a warning instead of refusing the run; a widget input
+  keeps its own value; a required one is still an error.
+- `get_run_status` reports an interrupted run as an error (it said `success`), keeps
+  the error status after ComfyUI's closing event, gives the queue position in run
+  order, and no longer says `unknown` for a run that finishes while it looks.
+- `manage_queue(interrupt)` stops only the prompt it checked, never one that started
+  in the meantime, and honours `prompt_ids`. `delete` counts what was really pending
+  and lists the rest as `not_pending`.
+- A sweep keeps its finished cells and contact sheet when ComfyUI goes away. A run
+  whose event stream closes returns `disconnected` with its `prompt_id`, and a stopped
+  ComfyUI gives the usual "can't reach ComfyUI" message for a run too.
+- 3D files (`SaveGLB`) are listed as outputs and can be saved with `save_output`.
+- A failed preview fetch, or a video listed first, no longer costs the run's result
+  or its preview image.
+- `run_workflow(wait=False, save_dir=...)` is refused before the seed is advanced.
+- `connect` rejects an output number the node doesn't have.
+- PrimitiveNode values get `%date%` filled in and list values wrapped like typed ones;
+  API import unwraps list values; a subgraph input wired straight to an output works.
+- A user and password in `COMFYUI_URL` are kept out of messages and tool results, and
+  a URL without `http://` works.
+- A Comfy Registry outage or non-JSON answer no longer fails `diagnose_workflow`; an
+  empty `data:` in a learned file no longer fails `record_learning`; a truncated image
+  is reported as not decodable.
+
+### Changed
+
+- `list_models`, `list_templates` and `list_workflows` match all words of `search` in
+  any order ("flux inpaint"), and `list_workflows` caps the names it returns.
+
 ## 0.25.24 - nudge and sweep timing feedback
 
 ### Fixed

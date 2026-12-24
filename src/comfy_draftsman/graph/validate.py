@@ -309,8 +309,9 @@ def _autogrow_findings(
         # either spelling counts: an imported graph carries whatever the frontend
         # wrote, a draftsman-authored one carries the dotted API name
         for slot in (node.input_by_name(n) or node.input_by_name(f"{marker}.{n}"),)
-        # a bypassed dead end is omitted from the prompt, so it fills nothing
-        if slot is not None and slot.link is not None and _source_origin(wf, slot) is not None
+        # a muted source or a bypassed dead end is omitted from the prompt, so it fills nothing
+        if slot is not None and slot.link is not None
+        and (origin := _source_origin(wf, slot)) is not None and wf.nodes[origin[0]].mode != MODE_MUTE
     ]
     if len(wired) >= template["min"]:
         return []
@@ -331,8 +332,8 @@ def _autogrow_findings(
 
 
 def _source_origin(wf: Workflow, slot: Any) -> tuple[int, int] | None:
-    """Real producer behind a wired slot; None for a bypassed dead end, which
-    to_api omits exactly as the frontend does at queue time."""
+    """Real producer behind a wired slot (it may be muted); None for a bypassed dead
+    end. to_api omits both exactly as the frontend does at queue time."""
     link = wf.links.get(slot.link)
     return None if link is None else wf._trace_origin(link.origin_id, link.origin_slot, 0, slot.type)
 
@@ -340,12 +341,9 @@ def _source_origin(wf: Workflow, slot: Any) -> tuple[int, int] | None:
 def _connected_source_finding(
     wf: Workflow, node: Node, input_label: str, slot: Any, required: bool = True
 ) -> dict[str, Any] | None:
-    """A wired slot whose source resolves to nothing, or to a MUTED node, leaves
-    `to_api` emitting a dangling `[node_id, slot]` reference - the muted node is
-    dropped from the API document entirely, so ComfyUI's own validator raises a
-    raw KeyError instead of a clean rejection. A muted source breaks either way;
-    a dead (bypassed) source only breaks a REQUIRED input - on an optional one
-    the input is simply omitted and the run proceeds, so it is a warning."""
+    """A wired slot whose source is a MUTED node, or resolves to nothing: `to_api`
+    leaves the input out, as the browser does. That breaks a REQUIRED input; an
+    optional one just runs empty, so there it is a warning."""
     origin = _source_origin(wf, slot)
     if origin is None:
         if not required:
@@ -371,13 +369,23 @@ def _connected_source_finding(
         )
     src = wf.nodes.get(origin[0])
     if src is not None and src.mode == MODE_MUTE:
+        if not required:
+            return _finding(
+                "warning",
+                "muted-input-source",
+                f"{node.type} #{node.id}: optional input '{input_label}' is fed by muted "
+                f"node #{src.id} ({src.type}), so it is left empty for this run. Fine if "
+                f"intended; otherwise unmute #{src.id} (set_mode 0)",
+                node.id,
+                input=input_label,
+            )
         return _finding(
             "error",
             "muted-input-source",
             f"{node.type} #{node.id}: input '{input_label}' is fed by muted node "
             f"#{src.id} ({src.type}) - a muted node is dropped from the prompt, so "
-            f"this input points at a node that isn't there and ComfyUI fails with a "
-            f"raw KeyError (a dangling link). Unmute #{src.id} (set_mode 0), "
+            "this required input arrives empty and ComfyUI rejects the node. "
+            f"Unmute #{src.id} (set_mode 0), "
             "disconnect the input, or rewire it to an active source",
             node.id,
             input=input_label,

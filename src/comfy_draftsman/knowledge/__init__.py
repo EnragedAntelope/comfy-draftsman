@@ -291,12 +291,13 @@ def save_learning(
             raise ValueError(f"learned file {path} is not valid YAML ({e}); fix or remove it first") from e
     existing.setdefault("family", family)
     today = date.today().isoformat()
-    replaced = replaced_leaves(existing.get("data", {}), updates)
+    data = existing.get("data") or {}  # a hand-edited file can hold an empty `data:`
+    replaced = replaced_leaves(data, updates)
     if replaced:
         existing.setdefault("superseded", []).extend(
             {"date": today, "key": key, "value": value} for key, value in replaced
         )
-    existing["data"] = deep_merge(existing.get("data", {}), updates)
+    existing["data"] = deep_merge(data, updates)
     sources = existing.setdefault("sources", [])
     sources.append({"date": today, "source": source})
     # write-then-rename: an interrupted write must not leave a truncated file

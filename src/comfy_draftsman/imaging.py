@@ -40,6 +40,7 @@ def downscale_image(data: bytes, max_dim: int | None) -> tuple[bytes, str, int, 
     """
     try:
         img: PILImage.Image = PILImage.open(io.BytesIO(data))
+        img.load()  # open() reads only the header; a truncated file fails here
         src_format = (img.format or "png").lower()
         needs_resize = max_dim and max(img.size) > max_dim
     except Exception as e:

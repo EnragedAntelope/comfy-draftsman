@@ -380,7 +380,7 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   produced blocking errors that refused `run_workflow`/`save_workflow` for a
   graph whose prompt document didn't contain those nodes at all. What a disabled
   node does to its *consumers* is still checked, on the active consumer:
-  `muted-input-source` (a mute never runs, leaving a dangling reference) and
+  `muted-input-source` (a mute never runs, so its consumer's input is left out) and
   `dead-input-source` (bypass is a passthrough, so a bypassed node with its own
   input unconnected forwards a hole and `to_api` silently drops the consumer's
   input).
@@ -417,10 +417,21 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - **A dead (bypassed) source is an error only on a REQUIRED input.** On an
   optional input or an autogrow socket `to_api` omits the input, exactly as the
   frontend does, and the run succeeds (a bypassed LoadImage on TextGenerate's
-  `images.image1`), so `dead-input-source` is a warning there. A muted source
-  stays an error everywhere (dangling reference). Dead autogrow sockets do not
-  count toward the container's `min`, so `autogrow-underfilled` still catches a
-  container left short.
+  `images.image1`), so `dead-input-source` is a warning there. Since 0.25.25 a
+  muted source works the same way: `to_api` used to emit a reference to the
+  missing node, but the frontend's `graphToPrompt` deletes such inputs. Neither
+  kind counts toward an autogrow container's `min`, so `autogrow-underfilled`
+  still catches a container left short.
+- **Links inside a subgraph definition are objects, never arrays.** The frontend
+  reads array links only when the graph says `version: 0.4`, which definitions
+  never do; an array there loads as a link without an id and the subgraph opens
+  unwired, with no error. `update_subgraph` writes objects (keeping `parentId`,
+  the reroute) and `from_ui` converts arrays an older draftsman left. Check a
+  change here in the real editor: `to_api` reads both forms, so tests and headless
+  runs look fine either way.
+- **Unknown slot and node keys are kept by allowlist (`_SLOT_KEYS`, `_NODE_KEYS`).**
+  Never pass `widgets_values_named` through an edit: the frontend saves it next to
+  `widgets_values` and can prefer it on load, which would undo the edit.
 - **`socket_names` is required on every path that REBUILDS an existing node's
   `widgets_values`.** A pack's custom JS-widget input is only recognizable
   per-instance (`widgets._is_custom_widget`), so a slot walk without the node's
@@ -1037,6 +1048,10 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 
 Open:
 
+- **[OPEN] Read `widgets_values_named` on import.** Current frontends save every
+  widget's value by name as well as by position. Where it is present, a node whose
+  positional values drifted (`widget_drift`, misaligned JS packs) could be mapped by
+  name instead of only being reported.
 - **[OPEN] VRAM floors for the unsourced families.** Most family YAMLs (every one
   without a `hardware:` block - grep the floor) correctly report nothing. The
   0.25.6 Comfy-Org families are template-default floors only: components and
@@ -1079,7 +1094,7 @@ Open:
   emitting a raw value would trade a loud, honest error for a silently-wrong
   render. A real fix needs per-pack resolution logic; 0.25.0 added it for the LM
   Lora Loader's `text`/`loras` pair only (see the saved-widget-name gotcha). The
-  Randomizer and Pool configs keep the honest stop. Workaround for a caller that
+  Randomizer and Pool followed in 0.25.14 (a known saved layout). Workaround for a caller that
   must run such a graph headlessly: connect the input to a plain-STRING source,
   swap in the pack's plain-STRING node variant, or run it from the ComfyUI
   frontend. (Code note: `validate` blocks on any widget-backed unconnected

@@ -494,9 +494,10 @@ async def test_manage_queue_actions_dispatch(wired):
         done.append(("delete", tuple(ids)))
 
     client.delete_queue_items = fake_delete
-    await server.manage_queue("interrupt")
-    await server.manage_queue("clear")
-    await server.manage_queue("delete", prompt_ids=["a", "b"])
+    client.queue = {"queue_running": [[0, "r", {}]], "queue_pending": [[1, "a", {}], [2, "b", {}]]}
+    await server.manage_queue("interrupt", confirm=True)
+    await server.manage_queue("clear", confirm=True)
+    await server.manage_queue("delete", prompt_ids=["a", "b"], confirm=True)
     result = await server.manage_queue("free", unload_models=True)
     assert done == ["interrupt", "clear_queue", ("delete", ("a", "b")), "free"]
     assert "unloaded models" in result["done"]

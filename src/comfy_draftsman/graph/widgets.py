@@ -382,6 +382,14 @@ def lm_layout(class_type: str, object_info: dict[str, Any]) -> tuple[list[str], 
     return None
 
 
+def unwrap_value(value: Any) -> Any:
+    """An API input as its widget holds it: lists travel as {"__value__": [...]}
+    (a curve adds "__type__") so /prompt can't read them as a link."""
+    if isinstance(value, dict) and "__value__" in value and set(value) <= {"__value__", "__type__"}:
+        return value["__value__"]
+    return value
+
+
 def lm_from_named(class_type: str, named: dict[str, Any], object_info: dict[str, Any]) -> tuple[list[str], list[Any]] | None:
     """A LoRA Manager node's saved layout filled from API inputs (an API prompt
     wraps list values as {"__value__": [...]}); None for other classes."""
@@ -392,7 +400,7 @@ def lm_from_named(class_type: str, named: dict[str, Any], object_info: dict[str,
     for i, name in enumerate(names):
         if name in named:
             v = named[name]
-            values[i] = v["__value__"] if isinstance(v, dict) and set(v) == {"__value__"} else v
+            values[i] = unwrap_value(v)
     if "text" in names and "loras" in names and isinstance(values[names.index("text")], str):
         t, lo = names.index("text"), names.index("loras")
         if not values[lo]:

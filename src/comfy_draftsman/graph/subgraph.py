@@ -210,7 +210,9 @@ def _expand(
     for ln in inner.links.values():
         if ln.origin_id == BOUNDARY_INPUT:
             feed = ext_feed.get(ln.origin_slot)
-            if feed is not None and ln.target_id in id_map:
+            if feed is not None and ln.target_id == BOUNDARY_OUTPUT:
+                boundary_out[ln.target_slot] = feed  # an input wired straight through
+            elif feed is not None and ln.target_id in id_map:
                 add_link(feed[0], feed[1], id_map[ln.target_id], ln.target_slot, ln.type)
             # no external feed: an inner widget input keeps its widget value;
             # a non-widget required input stays unconnected (validate reports it)

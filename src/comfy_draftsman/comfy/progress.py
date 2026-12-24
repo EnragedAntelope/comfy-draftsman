@@ -128,7 +128,9 @@ class ProgressTracker:
             state["status"] = "running"
         elif kind == "executing":
             if data.get("node") is None:
-                state["status"] = "finished"
+                # ComfyUI sends this after every prompt, a failed one included
+                if state["status"] != "error":
+                    state["status"] = "finished"
             else:
                 state["status"] = "running"
                 state["node"] = data.get("node")

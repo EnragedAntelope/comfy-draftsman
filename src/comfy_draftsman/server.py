@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
+import httpx
 import yaml
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.utilities.types import Image
@@ -777,7 +778,7 @@ async def get_instance_info() -> dict[str, Any]:
         for d in stats.get("devices", [])
     ]
     return {
-        "url": _config().comfyui_url,
+        "url": _config().display_url,
         "comfyui_version": stats.get("system", {}).get("comfyui_version"),
         "os": stats.get("system", {}).get("os"),
         "devices": devices,
@@ -812,7 +813,7 @@ async def check_setup() -> dict[str, Any]:
         stats = await _client().get_system_stats()
         version = stats.get("system", {}).get("comfyui_version") or "unknown"
         checks.append(
-            {"name": "comfyui", "ok": True, "detail": f"reachable at {cfg.comfyui_url} (v{version})"}
+            {"name": "comfyui", "ok": True, "detail": f"reachable at {cfg.display_url} (v{version})"}
         )
         reachable = True
     except ComfyConnectionError as e:
@@ -820,7 +821,7 @@ async def check_setup() -> dict[str, Any]:
         reachable = False
     except Exception as e:  # reached it, but it answered oddly - still actionable
         checks.append(
-            {"name": "comfyui", "ok": False, "detail": f"error talking to {cfg.comfyui_url}: {e}"}
+            {"name": "comfyui", "ok": False, "detail": f"error talking to {cfg.display_url}: {e}"}
         )
         reachable = False
 
@@ -1053,6 +1054,11 @@ async def _lora_manager_info(name: str) -> dict[str, Any] | None:
     return info
 
 
+def _has_words(text: str, search: str) -> bool:
+    text = text.lower()
+    return all(word in text for word in search.lower().split())
+
+
 @mcp.tool(annotations=_READ_INSTANCE)
 async def list_models(
     folder: str = "checkpoints", search: str = "", metadata_for: str = ""
@@ -1060,7 +1066,7 @@ async def list_models(
     """Model files installed on the instance. `folder` picks the model type:
     checkpoints, loras, vae, diffusion_models, text_encoders, upscale_models,
     controlnet, embeddings, ... (unknown folder -> the full available list).
-    `search` filters filenames (case-insensitive substring). `metadata_for`
+    `search` filters filenames (case-insensitive, all words). `metadata_for`
     (a .safetensors filename from this folder) returns its embedded training
     metadata instead - base model + top trigger tags, key for using a LoRA."""
     folders = await _client().list_model_folders()
@@ -1090,8 +1096,7 @@ async def list_models(
         return {"folder": folder, "file": metadata_for, "metadata": metadata_digest(meta), **extra}
     files = await _client().list_models(folder)
     if search:
-        needle = search.lower()
-        files = [f for f in files if needle in f.lower()]
+        files = [f for f in files if _has_words(f, search)]
     # cap like a combo list: `count` still reports the true total, so the agent
     # knows to narrow rather than assuming it has seen everything
     result: dict[str, Any] = {
@@ -1104,8 +1109,8 @@ async def list_models(
     if len(files) > _MODEL_FILES_CAP:
         result["truncated"] = len(files) - _MODEL_FILES_CAP
         result["hint"] = (
-            f"showing {_MODEL_FILES_CAP} of {len(files)}; pass search='substring' "
-            "to narrow (matching is case-insensitive on the filename)"
+            f"showing {_MODEL_FILES_CAP} of {len(files)}; pass search='words' "
+            "to narrow (every word must be in the filename, any case)"
         )
     elif search and not files:
         # a live session lost time here: a workflow referenced a Chroma checkpoint
@@ -1128,7 +1133,6 @@ async def list_templates(search: str = "") -> dict[str, Any]:
     Narrow with search= (matched against title/description/models); the catalog is
     ~450 templates, far more than one response should carry."""
     index = await _client().get_template_index()
-    needle = search.lower()
     out = []
     for module in index:
         for template in module.get("templates", []):
@@ -1142,7 +1146,7 @@ async def list_templates(search: str = "") -> dict[str, Any]:
             # match on the FULL record, not the clipped entry: a model name or a
             # detail past the description clip is exactly what a caller searches
             # for, and dropping it from the haystack would make it unfindable
-            if not needle or needle in json.dumps([entry, template]).lower():
+            if _has_words(json.dumps([entry, template]), search):
                 out.append(entry)
     shown = out[:_TEMPLATES_CAP]
     result: dict[str, Any] = {"count": len(out), "templates": shown}
@@ -1205,7 +1209,10 @@ def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[
         fix(f"#{n.id}", n.type, n.widgets_values, n.properties, {s.name for s in n.inputs})
     for sg in wf.subgraph_defs().values():
         for raw in sg.get("nodes") or []:
+            before = len(moved)
             fix(f"{sg.get('name')} #{raw.get('id')}", str(raw.get("type")), raw.get("widgets_values"), raw.get("properties"), _raw_sockets(raw))
+            if len(moved) > before:
+                raw.pop("widgets_values_named", None)  # the browser may prefer it: now stale
     return moved
 
 
@@ -1213,14 +1220,17 @@ def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[
 async def list_workflows(search: str = "") -> dict[str, Any]:
     """Workflows already saved in ComfyUI's workflow browser (userdata). Use a
     returned name with import_workflow(name=...) to load one WITHOUT pasting its
-    JSON. `search` filters names (case-insensitive substring)."""
-    names = [n[:-5] if n.endswith(".json") else n for n in await _client().list_userdata_workflows()]
-    if search:
-        needle = search.lower()
-        names = [n for n in names if needle in n.lower()]
-    result = {"count": len(names), "workflows": sorted(names)}
+    JSON. `search` filters names (case-insensitive, all words)."""
+    names = [n[:-5] if n.lower().endswith(".json") else n for n in await _client().list_userdata_workflows()]
+    names = sorted(n for n in names if _has_words(n, search))
+    result: dict[str, Any] = {"count": len(names), "workflows": names[:_MODEL_FILES_CAP]}
     if search:
         result["search"] = search
+    if len(names) > _MODEL_FILES_CAP:
+        result["hint"] = (
+            f"showing {_MODEL_FILES_CAP} of {len(names)}; pass search='words' to narrow, "
+            "or find_workflow to rank them by what they do"
+        )
     return result
 
 
@@ -3392,7 +3402,7 @@ async def _run_sweep(
         # render the frozen stage once, then feed every cell a LoadImage of it
         try:
             frozen = await _freeze_stage(wf, freeze, object_info, prepared, timeout_seconds, _extra_data(wf), bool(front))
-        except (ValueError, ComfyValidationError) as e:
+        except (ValueError, ComfyValidationError, ComfyConnectionError, httpx.HTTPError) as e:
             return {"status": "invalid", "error": f"freeze: {str(e)[:300]}"}
     runs: list[dict[str, Any]] = []
     grid: list[list[tuple[PILImage.Image | None, str]]] = []
@@ -3444,6 +3454,12 @@ async def _run_sweep(
                 entry.update(status="rejected", error=str(e)[:200])
                 row.append((None, f"{tag}: rejected"))
                 continue
+            except (ComfyConnectionError, httpx.HTTPError) as e:
+                # keep the finished cells: raising here would lose every one of them
+                entry.update(status="error", error=str(e)[:200])
+                row.append((None, f"{tag}: error"))
+                halt = "ComfyUI stopped answering during an earlier run"
+                continue
             if res.get("prompt_id"):
                 _record_submission(res["prompt_id"], workflow_id)
             entry.update(status=res["status"], elapsed_s=res.get("elapsed_s"), prompt_id=res.get("prompt_id"))
@@ -3476,6 +3492,9 @@ async def _run_sweep(
                     entry["save_errors"] = errs
             if res["status"] == "timeout":
                 halt = "an earlier run timed out (it may still be running on ComfyUI)"
+            elif res["status"] == "disconnected":
+                entry["hint"] = res["hint"]
+                halt = "ComfyUI closed the connection during an earlier run"
             elif time.monotonic() - started > _SWEEP_BUDGET_S:
                 halt = "the sweep's time budget ran out"
             image = None
@@ -3757,6 +3776,14 @@ async def run_workflow(
                 "classes), or run_workflow(allow_invalid=True) to submit anyway",
                 **_subgraph_edit_hint(capped),
             }
+    if save_dir and not wait:
+        return {
+            "status": "invalid",
+            "error": "save_dir only applies to a synchronous (wait=True) run, because "
+                     "relocation happens after the render finishes. For a background run, "
+                     "omit save_dir and call save_output(prompt_id=..., dest_dir=...) once "
+                     "get_run_status reports success.",
+        }
     try:
         api = wf.to_api(object_info)
     except ValueError as e:
@@ -3822,14 +3849,6 @@ async def run_workflow(
         warn = {**warn, "rolled": rolled[:12]}
     extra_data = _extra_data(wf)
     if not wait:
-        if save_dir:
-            return {
-                "status": "invalid",
-                "error": "save_dir only applies to a synchronous (wait=True) run, because "
-                         "relocation happens after the render finishes. For a background run, "
-                         "omit save_dir and call save_output(prompt_id=..., dest_dir=...) once "
-                         "get_run_status reports success.",
-            }
         tracker = _tracker()
         tracker.ensure_running()
         try:
@@ -3887,13 +3906,17 @@ async def run_workflow(
         # silently skipping the relocation the user asked for
         result["save_errors"] = [mount_error]
     if return_preview and ran_ok:
-        image_items = [o for o in result["outputs"] if o.get("kind") == "images"]
+        # SaveVideo reports its mp4 under "images" too
+        image_items = [
+            o for o in result["outputs"]
+            if o.get("kind") == "images" and not is_video(str(o.get("filename")))
+        ]
         if image_items:
-            data = await _client().fetch_output(image_items[0])
             try:
+                data = await _client().fetch_output(image_items[0])
                 thumb, fmt, _, _ = downscale_image(data, PREVIEW_MAX_DIM)
-            except ValueError:
-                return result  # first "image" output isn't decodable; refs still returned
+            except (ValueError, ComfyConnectionError, httpx.HTTPError):
+                return result  # the render is done; its refs matter more than a thumbnail
             result["preview"] = (
                 f"inline image is a <={PREVIEW_MAX_DIM}px thumbnail of "
                 f"{image_items[0].get('filename')} - view_output(filename=..., "
@@ -4061,10 +4084,22 @@ async def save_output(
 
 
 def _history_error(history: dict[str, Any]) -> dict[str, Any] | None:
-    for name, data in history.get("status", {}).get("messages", []) or []:
+    status = history.get("status") or {}
+    for name, data in status.get("messages") or []:
         if name == "execution_error":
             return execution_error(data)
+        if name == "execution_interrupted":
+            return execution_error({**data, "exception_message": "interrupted"})
+    if status.get("status_str") == "error":
+        return execution_error({"exception_message": "failed without details - see ComfyUI's console"})
     return None
+
+
+def _queue_ids(queue: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """(running, pending) prompt ids, pending in the order they will run: ComfyUI
+    returns its heap as stored, where only the first entry is in place."""
+    pending = sorted(queue.get("queue_pending") or [], key=lambda entry: entry[0])
+    return [entry[1] for entry in queue.get("queue_running") or []], [entry[1] for entry in pending]
 
 
 @mcp.tool(annotations=_READ_INSTANCE)
@@ -4075,6 +4110,21 @@ async def get_run_status(prompt_id: str, full_output: str = "") -> dict[str, Any
     finished. full_output=<node_id> returns that node's text unclipped."""
     client = _client()
     history = await client.get_history(prompt_id)
+    snapshot: dict[str, Any] = {}
+    if not history:
+        running, pending = _queue_ids(await client.get_queue())
+        snapshot = _tracker().snapshot(prompt_id)
+        if prompt_id in running:
+            return {**snapshot, "status": "running", "prompt_id": prompt_id, **_workflow_tag(prompt_id)}
+        if prompt_id in pending:
+            return {
+                "status": "pending",
+                "prompt_id": prompt_id,
+                "queue_position": pending.index(prompt_id) + 1,
+                "queue_pending": len(pending),
+                **_workflow_tag(prompt_id),
+            }
+        history = await client.get_history(prompt_id)  # it may have finished between the two reads
     if history:
         error = _history_error(history)
         result: dict[str, Any] = {
@@ -4118,25 +4168,11 @@ async def get_run_status(prompt_id: str, full_output: str = "") -> dict[str, Any
             if result["status"] == "success":
                 result["hint"] = "view_output(filename=...) to see an image output"
         return result
-    queue = await client.get_queue()
-    running = [entry[1] for entry in queue.get("queue_running", [])]
-    pending = [entry[1] for entry in queue.get("queue_pending", [])]
-    snapshot = _tracker().snapshot(prompt_id)
-    if prompt_id in running:
-        return {"status": "running", "prompt_id": prompt_id, **snapshot, **_workflow_tag(prompt_id)}
-    if prompt_id in pending:
-        return {
-            "status": "pending",
-            "prompt_id": prompt_id,
-            "queue_position": pending.index(prompt_id) + 1,
-            "queue_pending": len(pending),
-            **_workflow_tag(prompt_id),
-        }
     return {
+        **snapshot,
         "status": "unknown",
         "prompt_id": prompt_id,
         "note": "not in queue or history - wrong prompt_id, or history was cleared",
-        **snapshot,
     }
 
 
@@ -4220,9 +4256,7 @@ async def _confirm_destroys_others(
     if confirm:
         return None  # the user has already been asked
     try:
-        queue = await client.get_queue()
-        running = [entry[1] for entry in queue.get("queue_running", [])]
-        pending = [entry[1] for entry in queue.get("queue_pending", [])]
+        running, pending = _queue_ids(await client.get_queue())
     except Exception:
         return None
     if action == "interrupt":
@@ -4264,9 +4298,7 @@ async def manage_queue(
     confirm=True once the user agrees."""
     client = _client()
     if action == "status":
-        queue = await client.get_queue()
-        running = [entry[1] for entry in queue.get("queue_running", [])]
-        pending = [entry[1] for entry in queue.get("queue_pending", [])]
+        running, pending = _queue_ids(await client.get_queue())
         result: dict[str, Any] = {"running": running, "pending": pending, "pending_count": len(pending)}
         # attribute whichever of these prompt_ids THIS process queued via
         # run_workflow - the rest are someone else's job (the user's own queue,
@@ -4286,19 +4318,34 @@ async def manage_queue(
     if action in ("interrupt", "clear", "delete"):
         if action == "delete" and not prompt_ids:
             return {"error": "delete requires prompt_ids"}
+        running, pending = [], []
+        if action != "clear":
+            # read before the gate, so a job that starts while the user decides is never hit
+            running, pending = _queue_ids(await client.get_queue())
         refusal = await _confirm_destroys_others(ctx, client, action, prompt_ids, confirm)
         if refusal is not None:
             return refusal
     if action == "interrupt":
-        await client.interrupt()
-        return {"done": "interrupt sent to the running prompt"}
+        targets = [pid for pid in running if not prompt_ids or pid in prompt_ids]
+        if not targets:
+            return {"error": "nothing to interrupt: " + (
+                "those prompts are not running - use delete for pending ones" if prompt_ids
+                else "no prompt is running")}
+        for pid in targets:
+            await client.interrupt(pid)
+        return {"done": "interrupt sent to the running prompt", "prompt_ids": targets}
     if action == "clear":
         await client.clear_queue()
         return {"done": "pending queue cleared"}
     if action == "delete":
-        targets = prompt_ids or []
-        await client.delete_queue_items(targets)
-        return {"done": f"deleted {len(targets)} pending prompt(s)"}
+        targets = [pid for pid in prompt_ids or [] if pid in pending]
+        if targets:
+            await client.delete_queue_items(targets)
+        deleted: dict[str, Any] = {"done": f"deleted {len(targets)} pending prompt(s)"}
+        if missed := [pid for pid in prompt_ids or [] if pid not in targets]:
+            deleted["not_pending"] = missed[:20]
+            deleted["note"] = "not_pending ids were left alone: running (use interrupt), finished or unknown"
+        return deleted
     await client.free(unload_models=unload_models)
     return {"done": "freed memory" + (" and unloaded models" if unload_models else "")}
 
@@ -4678,7 +4725,7 @@ def capabilities_resource() -> str:
     return json.dumps(
         {
             "draftsman_version": __version__,
-            "comfyui_url": cfg.comfyui_url,
+            "comfyui_url": cfg.display_url,
             "relocation": _mount_status(),
             # run_workflow(wait=False) queues in the background; poll get_run_status
             "background_runs": True,
