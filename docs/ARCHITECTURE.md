@@ -326,8 +326,13 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
     generic tool cannot replay a pack's client-side JS; the honest outcome is a
     loud, actionable stop.
   - *`%date:FORMAT%` filename tokens:* substituted in `to_api` only (the saved UI
-    doc keeps the literal token for the browser). `.NET`-style tokens, longest
-    first (`yyyy` before `yy`). See `model._substitute_filename_tokens`.
+    doc keeps the literal token for the browser), and only in a `filename_prefix`
+    widget, typed or fed by a PrimitiveNode. The frontend does this for the core savers
+    and sends every other string as typed (checked with `graphToPrompt` in the live
+    editor), so a token in a RegexReplace or StringConcatenate reaches the node.
+    Custom savers get it too, since packs mirror the core behaviour in their own JS or
+    Python. `.NET`-style tokens, longest first (`yyyy` before `yy`). See
+    `model._substitute_filename_tokens`.
   - *Seed `control_after_generate`:* `run_workflow(roll_seeds=True)` re-rolls
     randomize/increment/decrement seeds before submit and **persists** the new
     value (so `inspect` reflects the run and increment advances). The API itself
@@ -431,7 +436,16 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   runs look fine either way.
 - **Unknown slot and node keys are kept by allowlist (`_SLOT_KEYS`, `_NODE_KEYS`).**
   Never pass `widgets_values_named` through an edit: the frontend saves it next to
-  `widgets_values` and can prefer it on load, which would undo the edit.
+  `widgets_values` and prefers it on load by default (setting
+  `Comfy.Workflow.NamedValuesRestore`), which would undo the edit.
+- **`widgets_values_named` is read once, at import (`server._settle_named_values`).**
+  A node that gained a parameter since the save has positions that no longer match the
+  schema, while the browser restores it correctly by name. `widgets.realign_by_name`
+  rebuilds the array only when the names the schema knows hold exactly the positional
+  values in order: then nobody edited just one record, and no pack JS widget sits in the
+  array (the rebuild would drop it and shift the saved file). Anything else that
+  disagrees is reported in `value_conflicts` and the positional value stays. A schema
+  whose `control_after_generate` is a string names that widget after it (`randomize`).
 - **`socket_names` is required on every path that REBUILDS an existing node's
   `widgets_values`.** A pack's custom JS-widget input is only recognizable
   per-instance (`widgets._is_custom_widget`), so a slot walk without the node's
@@ -931,7 +945,8 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   peaks at a fixed period sets `banding: {grain_period_px, grain_max}` in its YAML: a
   flagged score whose stripe is within 1 px of that period and under `grain_max` is
   reported as `banding_grain`, not `banding_stripe`. H3-Image's 16 px grain scores
-  10-23 with nothing visible at 6x contrast.
+  10-23 with nothing visible at 6x contrast; Krea2's scores 8-15 on snow, fur and
+  similar texture, nothing visible at 4x.
 - **The session store writes through.** `server._persist` runs after every mutating
   tool (create/import/edit/organize/port, and seed rolls), best-effort on `OSError`,
   because the MCP server is a per-conversation process and an in-memory-only workflow
@@ -1056,10 +1071,10 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 
 Open:
 
-- **[OPEN] Read `widgets_values_named` on import.** Current frontends save every
-  widget's value by name as well as by position. Where it is present, a node whose
-  positional values drifted (`widget_drift`, misaligned JS packs) could be mapped by
-  name instead of only being reported.
+- **[OPEN] Realign packs whose JS widgets sit in `widgets_values`.** 0.25.27 maps
+  drifted nodes by `widgets_values_named` only when the schema knows every positional
+  value. A pack with its own JS widget in the array is still only reported: rebuilding
+  it needs to know whether the pack's current JS saves that widget by position.
 - **[OPEN] VRAM floors for the unsourced families.** Most family YAMLs (every one
   without a `hardware:` block - grep the floor) correctly report nothing. The
   0.25.6 Comfy-Org families are template-default floors only: components and

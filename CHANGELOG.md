@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.25.27 - sweep and saver feedback
+
+### Added
+
+- `get_instance_info` returns `output_dir`, ComfyUI's output folder on its own machine,
+  when the launch arguments say where it is.
+- `import_workflow` lists `value_conflicts`: widgets a file stores two different values
+  for, by position and by name. The editor restores the named one, so a file changed by
+  another tool could show one value there while draftsman ran the other.
+
+### Fixed
+
+- `import_workflow` matches values by their saved names when a node gained or moved a
+  parameter since the file was saved, as the browser does, and lists the nodes in
+  `widgets_realigned`. Every later value was read as its neighbour's. Nodes where this
+  can't be done safely keep their values and are reported as before.
+- `%date%` tokens expand only in a `filename_prefix` widget, as in the browser. Any
+  other text holding one was changed too, so a run did not test the node's own date
+  handling. A saver whose prefix arrives over a link now gets the token as typed.
+- `set_pos` raises a `size` smaller than the editor draws and says so. The next node
+  could end up overlapped.
+- Sweep contact, crop and frame sheets have larger labels on two lines, numbered `#1`,
+  `#2`, ...; each run carries the same number as `cell`. The label, seed and timing ran
+  together in tiny text.
+- Krea2's 16 px VAE grain is reported as `banding_grain`, not as visible stripes.
+- `view_output(max_dim=None)` re-encodes a large image at higher quality, and any
+  re-encoded view says so in `note`. `save_output` still copies the exact file.
+- A finding on a node inside a subgraph names it `#<instance>:<inner>`. It used an
+  internal id that is in no file and changed when a node was added.
+- Pillow 10.1 or newer is required (it was 10.0).
+
 ## 0.25.26 - workflow sharing feedback
 
 ### Fixed

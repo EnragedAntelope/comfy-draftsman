@@ -629,6 +629,8 @@ async def test_oversized_crop_sheet_is_a_file_not_an_inline_image(sweep_env):
 async def test_each_crop_box_gets_its_own_sheet_and_fractions_track_the_image(sweep_env):
     from PIL import Image
 
+    from comfy_draftsman.imaging import LABEL_H
+
     server, _client, _wf, _node, wf_id, out = sweep_env
     body, *_ = await server.run_workflow(
         wf_id, front=True, save_dir=str(out),
@@ -637,7 +639,7 @@ async def test_each_crop_box_gets_its_own_sheet_and_fractions_track_the_image(sw
     assert len(body["crop_sheets"]) == 2
     # the fraction box is a quarter of 1024x768 -> 256x192, 1:1, two runs side by side
     frac = Image.open(body["crop_sheets"][1])
-    assert frac.size == (2 * 256, 192 + 18)
+    assert frac.size == (2 * 256, 192 + LABEL_H)
 
 
 def test_fractional_crop_box_caps_at_crop_max_around_its_centre():

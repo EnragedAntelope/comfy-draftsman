@@ -575,7 +575,15 @@ def validate(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
                 subgraph=d.get("subgraph"),
             )
         )
+
+    def saved_id(match: re.Match[str]) -> str:
+        # an expanded node's id exists only in this flattened copy, and shifts when a
+        # top-level node is added; "instance:inner" can be found in the file
+        origin = provenance.get(int(match.group(1)))
+        return f"#{origin['path']}" if origin else match.group(0)
+
     for f in findings:
+        f["message"] = re.sub(r"#(\d+)\b", saved_id, f["message"])
         origin = provenance.get(f.get("node_id", -1))
         if origin:
             f["subgraph"] = origin["subgraph"]

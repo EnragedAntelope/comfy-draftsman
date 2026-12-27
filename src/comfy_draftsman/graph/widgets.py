@@ -46,6 +46,7 @@ FRONTEND_SEED_MAX = 1125899906842624  # 2**50, the frontend's SAFE_INTEGER_MAX f
 DYNAMIC_COMBO_TYPE = "COMFY_DYNAMICCOMBO_V3"
 
 CONTROL_SUFFIX = "__control_after_generate"
+CONTROL_MODES = ("fixed", "randomize", "increment", "decrement")
 UPLOAD_SUFFIX = "__upload"
 SYNTHETIC_SUFFIXES = (CONTROL_SUFFIX, UPLOAD_SUFFIX)
 
@@ -865,6 +866,35 @@ def widgets_to_named(
     for slot, value in zip(slots, widgets_values or [], strict=False):
         named[slot] = value
     return named
+
+
+def realign_by_name(
+    class_type: str,
+    values: list[Any],
+    saved: dict[str, Any],
+    object_info: dict[str, Any],
+    socket_names: set[str] | None = None,
+) -> list[Any] | None:
+    """``widgets_values`` rebuilt from ``saved`` (the file's ``widgets_values_named``),
+    for a node whose schema gained or moved a parameter since the save, so every later
+    positional value reads as its neighbour. The browser restores by name and is not
+    affected. None unless it is certain: the names the schema knows hold exactly the
+    positional values, in order. So nobody edited just one record, and no pack JS widget
+    sits in the array (rebuilding would drop it); one saved by name only is a display."""
+    slots = all_slot_names(class_type, object_info)
+    # a schema's control_after_generate may be a string, which becomes the widget's name
+    saved = {
+        "control_after_generate" if k in CONTROL_MODES and k not in slots else k: v for k, v in saved.items()
+    }
+    named = {k: v for k, v in alias_control(saved, slots).items() if k in slots}
+    if [(type(v), v) for v in named.values()] != [(type(v), v) for v in values]:
+        return None
+    try:
+        rebuilt = named_to_widgets(class_type, named, object_info, socket_names)
+        read_back = widgets_to_named(class_type, rebuilt, object_info, socket_names)
+    except ValueError:
+        return None
+    return rebuilt if all(n in read_back and read_back[n] == v for n, v in named.items()) else None
 
 
 def named_for_api(

@@ -117,10 +117,10 @@ async def test_edit_workflow_set_pos(wired):
 async def test_edit_workflow_set_pos_with_size(wired):
     workflow, wf_id, ids = wired
     await server.edit_workflow(
-        wf_id, [{"op": "set_pos", "node_id": ids["a"], "pos": [5.0, 6.0], "size": [400.0, 80.0]}]
+        wf_id, [{"op": "set_pos", "node_id": ids["a"], "pos": [5.0, 6.0], "size": [400.0, 180.0]}]
     )
     assert workflow.nodes[ids["a"]].pos == [5.0, 6.0]
-    assert workflow.nodes[ids["a"]].size == [400.0, 80.0]
+    assert workflow.nodes[ids["a"]].size == [400.0, 180.0]
 
 
 async def test_edit_workflow_set_pos_bad_shape_errors(wired):

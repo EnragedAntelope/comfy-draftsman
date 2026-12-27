@@ -114,9 +114,6 @@ def test_primitive_value_gets_the_same_treatment_as_a_typed_one():
     prim = wf.add_node("PrimitiveNode")
     boxes = wf.add_node("Boxes", object_info=OI)
     wf.connect(prim.id, 0, boxes.id, "boxes", OI)
-    prim.widgets_values = ["%date:yyyy%/x", "fixed"]
-    sent = wf.to_api(OI)[str(boxes.id)]["inputs"]["boxes"]
-    assert "%" not in sent and sent.endswith("/x")
     prim.widgets_values = [[1, 2], "fixed"]
     assert wf.to_api(OI)[str(boxes.id)]["inputs"]["boxes"] == {"__value__": [1, 2]}
 

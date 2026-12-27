@@ -1,3 +1,3 @@
 """comfy-draftsman: MCP server that drafts readable, annotated ComfyUI workflows."""
 
-__version__ = "0.25.26"
+__version__ = "0.25.27"
