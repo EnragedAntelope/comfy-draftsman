@@ -18,6 +18,8 @@ import io
 import itertools
 import json
 import math
+import ntpath
+import posixpath
 import re
 import time
 from collections.abc import AsyncGenerator
@@ -42,7 +44,7 @@ from .comfy.progress import ProgressTracker, execution_error
 from .comfy.registry import RegistryClient, RegistryUnavailableError
 from .config import Config, load_config
 from .graph.annotate import annotate
-from .graph.layout import fit_size, is_text_display, nudge_overlaps
+from .graph.layout import fit_size, is_text_display, min_height, nudge_overlaps, title_width
 from .graph.lint import group_findings, lint, resolution_nodes
 from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
@@ -66,6 +68,7 @@ from .graph.widgets import (
     all_slot_names,
     combo_choices,
     positional_mapping_plausible,
+    realign_by_name,
     saved_widget_names,
     widget_slot_names,
     widget_specs,
@@ -756,7 +759,7 @@ def _summary(workflow_id: str, wf: Workflow) -> dict[str, Any]:
 
 @mcp.tool(annotations=_READ_INSTANCE)
 async def get_instance_info() -> dict[str, Any]:
-    """ComfyUI version, OS, VRAM, queue length, and render-relocation readiness of
+    """ComfyUI version, OS, VRAM, queue, output folder and render-relocation readiness of
     the connected instance. Call first. The `relocation` block reports whether
     COMFYUI_MOUNT_DIR is set and writable - if it isn't, renders can't be handed to
     the user automatically, so surface that to them before spending a render."""
@@ -784,9 +787,33 @@ async def get_instance_info() -> dict[str, Any]:
         "devices": devices,
         "queue_running": len(queue.get("queue_running", [])),
         "queue_pending": len(queue.get("queue_pending", [])),
+        **({"output_dir": out_dir} if (out_dir := _output_dir(stats.get("system") or {})) else {}),
         "relocation": _mount_status(),
         "knowledge_families": knowledge.list_families(_config().learned_dir),
     }
+
+
+def _output_dir(system: dict[str, Any]) -> str | None:
+    """ComfyUI's output folder on ITS machine, from its launch arguments; None when
+    they don't say (a default install run by a relative path)."""
+    argv = system.get("argv")
+    if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+        return None
+    path = ntpath if str(system.get("os", "")).startswith(("win", "nt")) else posixpath
+
+    def flag(name: str) -> str | None:
+        value = None
+        for i, arg in enumerate(argv):
+            if arg == name and i + 1 < len(argv):
+                value = argv[i + 1]
+            elif arg.startswith(name + "="):
+                value = arg.partition("=")[2]
+        return value
+
+    found = flag("--output-directory")
+    if found is None:
+        found = path.join(flag("--base-directory") or path.dirname(argv[0]), "output")
+    return path.normpath(found) if path.isabs(found) else None
 
 
 @mcp.tool(annotations=_READ_INSTANCE)
@@ -1214,6 +1241,52 @@ def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[
             if len(moved) > before:
                 raw.pop("widgets_values_named", None)  # the browser may prefer it: now stale
     return moved
+
+
+def _settle_named_values(
+    data: dict[str, Any], wf: Workflow, object_info: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Current editors save each widget value twice, by position and by name, and
+    restore by name. (realigned, conflicts): nodes whose positions no longer match the
+    schema and were rebuilt by name, and widgets whose two values differ because
+    something edited only one. Draftsman runs and saves the positional value."""
+    realigned: list[str] = []
+    conflicts: list[str] = []
+    places = [("", raw) for raw in data.get("nodes") or []]
+    for sg in wf.subgraph_defs().values():
+        places += [(f"{sg.get('name')} ", raw) for raw in sg.get("nodes") or []]
+    for where, raw in places:
+        if not isinstance(raw, dict):
+            continue
+        saved, values = raw.get("widgets_values_named"), raw.get("widgets_values")
+        kind = str(raw.get("type"))
+        if not isinstance(saved, dict) or not isinstance(values, list) or kind not in object_info:
+            continue
+        names = _raw_names(raw, object_info)
+        differs = [
+            (n, v) for n, v in zip(names or [], values, strict=False) if n in saved and saved[n] != v
+        ]
+        if names is not None and not differs:
+            continue
+        label = f"{where}#{raw.get('id')} {kind}"
+        if saved_widget_names(raw.get("properties"), values, kind) is None and (
+            rebuilt := realign_by_name(kind, values, saved, object_info, _raw_sockets(raw))
+        ):
+            if where:
+                raw["widgets_values"] = rebuilt
+            else:
+                wf.nodes[int(raw["id"])].widgets_values = rebuilt
+            realigned.append(label)
+            continue
+        if differs:
+            conflicts.append(
+                f"{label}: "
+                + "; ".join(f"{n} {_clip(v)!r} here, {_clip(saved[n])!r} in the browser" for n, v in differs[:3])
+                + (f"; and {', '.join(n for n, _ in differs[3:])}" if len(differs) > 3 else "")
+            )
+            if where:
+                raw.pop("widgets_values_named")  # as from_ui does for the top level
+    return realigned, conflicts
 
 
 @mcp.tool(annotations=_READ_INSTANCE)
@@ -1756,10 +1829,27 @@ async def import_workflow(
     with contextlib.suppress(ComfyConnectionError):  # a UI-format import works offline
         object_info = await _object_info_for(
             n.type for n in wf.nodes.values() if n.type not in wf.subgraph_defs())
+    realigned, conflicts = _settle_named_values(data, wf, object_info)
     moved = _resolve_subfolder_files(wf, object_info)
     workflow_id = _session().create(wf, title=title or "imported")
     _persist(workflow_id)
     summary = _summary(workflow_id, wf)
+    if realigned:
+        summary["widgets_realigned"] = realigned[:_FINDINGS_CAP]
+        summary["widgets_realigned_note"] = (
+            "these nodes gained or moved a parameter since the save, so their values were matched "
+            "by saved name, as the browser does; a new parameter has its default"
+        )
+    if conflicts:
+        summary["value_conflicts"] = conflicts[:_FINDINGS_CAP]
+        if len(conflicts) > _FINDINGS_CAP:
+            summary["value_conflicts"].append(f"... and {len(conflicts) - _FINDINGS_CAP} more")
+        summary["value_conflicts_note"] = (
+            "the file stores two values for these widgets and the editor shows the other one: "
+            "either something edited the file outside it, or the node's parameters changed since "
+            "the save. Draftsman runs and saves the 'here' value; set_widget any that should be "
+            "the browser's"
+        )
     if moved:
         summary["model_paths_resolved"] = moved[:_FINDINGS_CAP]
     if "nodes" not in data and (unknown := _unknown_api_inputs(data, await _object_info())):
@@ -2487,10 +2577,14 @@ def _apply_ops(
                 if not (isinstance(size, list | tuple) and len(size) == 2):
                     raise ValueError(f"set_pos: 'size' must be [w, h]; got {size!r}")
                 node.size = [float(size[0]), float(size[1])]
+                drawn = [max(node.size[0], title_width(node, object_info)), max(node.size[1], min_height(node, object_info))]
+                raised = drawn != node.size
+                node.size = drawn
             touched.add(node_id)
             applied.append(
                 f"moved #{node_id} to {node.pos}"
                 + (f", size {node.size}" if "size" in op else "")
+                + (" (raised: the editor draws it at least this big)" if "size" in op and raised else "")
             )
         elif kind == "add_group":
             node_ids = [int(nid) for nid in op["node_ids"]]
@@ -3427,17 +3521,21 @@ async def _run_sweep(
     started = time.monotonic()
     for (label, api, problem), trial in zip(prepared, trials, strict=True):
         if api is None:
-            runs.append({"label": label, "status": "invalid", "error": problem})
-            grid.append([(None, f"{label}: invalid")])
+            runs.append({"cell": len(runs) + 1, "label": label, "status": "invalid", "error": problem})
+            grid.append([(None, f"#{len(runs)} {label}\ninvalid")])
             continue
         row: list[tuple[PILImage.Image | None, str]] = []
         for seed in seeds:
             tag = label if seed is None else f"{label} s{seed}"
-            entry: dict[str, Any] = {"label": label, "seed": seed}
+            entry: dict[str, Any] = {"cell": len(runs) + 1, "label": label, "seed": seed}
             runs.append(entry)
+            # what the sheets print: a numbered name line, then seed and outcome
+            name_line = f"#{entry['cell']} {label}\n"
+            seed_line = "" if seed is None else f"seed {seed}"
+            sep = " | " if seed_line else ""
             if halt:
                 entry.update(status="skipped", reason=halt)
-                row.append((None, f"{tag}: skipped"))
+                row.append((None, f"{name_line}{seed_line}{sep}skipped"))
                 continue
             run_api = copy.deepcopy(api)
             cell = trial
@@ -3459,12 +3557,12 @@ async def _run_sweep(
                 )
             except ComfyValidationError as e:
                 entry.update(status="rejected", error=str(e)[:200])
-                row.append((None, f"{tag}: rejected"))
+                row.append((None, f"{name_line}{seed_line}{sep}rejected"))
                 continue
             except (ComfyConnectionError, httpx.HTTPError) as e:
                 # keep the finished cells: raising here would lose every one of them
                 entry.update(status="error", error=str(e)[:200])
-                row.append((None, f"{tag}: error"))
+                row.append((None, f"{name_line}{seed_line}{sep}error"))
                 halt = "ComfyUI stopped answering during an earlier run"
                 continue
             if res.get("prompt_id"):
@@ -3516,7 +3614,7 @@ async def _run_sweep(
                         video_strip, await _client().fetch_output(clip), clip["filename"])
                 no_strip |= strip is None
                 if strip is not None:
-                    strips.append([(strip, tag)])
+                    strips.append([(strip, name_line + seed_line)])
             if res["status"] == "success" and items:
                 try:
                     image = PILImage.open(io.BytesIO(await _client().fetch_output(items[0])))
@@ -3531,15 +3629,17 @@ async def _run_sweep(
                         entry["banding_grain"] = True  # the family's normal texture, not stripes
                     else:
                         entry["banding_stripe"] = stripe
-            secs = f" - {entry['elapsed_s']}s" if entry.get("elapsed_s") is not None else ""
+            outcome = f"{entry['elapsed_s']}s" if entry.get("elapsed_s") is not None else ""
             if entry.get("sampling_s") is not None:
-                secs = f" - {entry['sampling_s']}s sampling"  # comparable across runs
+                outcome = f"{entry['sampling_s']}s sampling"  # comparable across runs
             if entry.get("sampling_cached"):
-                secs = " - cached"
-            row.append((image, f"{tag}{secs}" if image else f"{tag}: {res['status']}"))
+                outcome = "cached"
+            if not image:
+                outcome = res["status"]
+            row.append((image, f"{name_line}{seed_line}{sep if outcome else ''}{outcome}"))
             tiles = crop_tiles(image, crops) if image else [None] * len(crops)
             for j, tile in enumerate(tiles):
-                crop_cells[j].append((tile, tag))
+                crop_cells[j].append((tile, name_line + seed_line))
         grid.append(row)
     out: dict[str, Any] = {
         "status": "success" if all(r.get("status") == "success" for r in runs) else "partial",
@@ -3954,7 +4054,8 @@ async def view_output(
     except Exception as e:
         return {"error": f"could not fetch {filename!r}: {e}"}
     try:
-        data, fmt, width, height = downscale_image(data, max_dim)
+        original = data
+        data, fmt, width, height = downscale_image(original, max_dim)
     except ValueError as e:
         return {"error": str(e), "hint": "only image outputs can be viewed inline"}
     # MCPServer serializes an Image only as a standalone return or a list element -
@@ -3969,6 +4070,8 @@ async def view_output(
             "format": fmt,
             "subfolder": subfolder,
             "type": type,
+            **({"note": f"re-encoded from {len(original) // 1024} KB; save_output copies the exact file"}
+               if data is not original else {}),
         }},
         Image(data=data, format=fmt),
     ]

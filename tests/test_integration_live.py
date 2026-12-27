@@ -12,7 +12,7 @@ import pytest
 from comfy_draftsman.comfy.client import ComfyClient
 from comfy_draftsman.config import Config
 from comfy_draftsman.graph import widgets as w
-from comfy_draftsman.graph.model import CONTROL_MODES, Workflow
+from comfy_draftsman.graph.model import Workflow
 from comfy_draftsman.graph.validate import validate
 from comfy_draftsman.session import Session
 
@@ -299,6 +299,6 @@ async def test_widget_layout_matches_frontend_blueprints(live_client):
             sockets = {i.get("name") for i in node.get("inputs") or []}
             slots = w.widget_slot_names(kind, object_info, values, sockets)
             for pos, slot in enumerate(slots):
-                if slot.endswith(w.CONTROL_SUFFIX) and pos < len(values) and values[pos] not in CONTROL_MODES:
+                if slot.endswith(w.CONTROL_SUFFIX) and pos < len(values) and values[pos] not in w.CONTROL_MODES:
                     mismatches.append(f"{index[key]['name']}: {kind} {slot} at {pos} holds {values[pos]!r}")
     assert not mismatches, "\n".join(sorted(set(mismatches)))

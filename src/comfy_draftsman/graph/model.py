@@ -58,7 +58,6 @@ _WILDCARD_SLOT_TYPES = {"*", "", "ANY", "ANYTYPE", "?"}
 # `ComfySwitchNode` (If/Else Switch) is MatchType in and MatchType out.
 MATCH_TYPE = "COMFY_MATCHTYPE_V3"
 
-CONTROL_MODES = ("fixed", "randomize", "increment", "decrement")
 
 
 def types_compatible(out_type: str | None, in_type: str | None) -> bool:
@@ -135,11 +134,13 @@ def _bypass_input_index(node: Any, slot: int, want: str | None) -> int:
     return -1
 
 
-# %date% / %date:FORMAT% filename-prefix tokens are substituted by a frontend
-# extension (pysssss / Custom-Scripts) before the browser submits; the backend
-# /prompt endpoint never processes them, so a headless run would pass the literal
-# token (illegal ':' on Windows) to the filesystem. Mirror the extension here at
-# API-serialization time. .NET-style tokens, longest-first so 'yyyy' beats 'yy'.
+# %date% / %date:FORMAT% tokens are substituted by the frontend
+# (Comfy.SaveImageExtraOutput) before it submits; the backend /prompt endpoint never
+# processes them, so a headless run would pass the literal token (illegal ':' on
+# Windows) to the filesystem. Mirror it at API-serialization time, for this one widget
+# only: anywhere else the browser sends the token as typed, for the node to handle.
+# .NET-style tokens, longest-first so 'yyyy' beats 'yy'.
+_FILENAME_WIDGET = "filename_prefix"
 _DATE_TOKEN_RE = re.compile(r"%date(?::([^%]*))?%")
 _DATE_TOKEN_MAP = (
     ("yyyy", "%Y"), ("yy", "%y"), ("MM", "%m"), ("dd", "%d"),
@@ -1142,9 +1143,9 @@ class Workflow:
         if not values:
             values = [""]
         if input_name in control_names:
-            if value not in CONTROL_MODES:
+            if value not in w.CONTROL_MODES:
                 raise ValueError(
-                    f"control_after_generate must be one of {list(CONTROL_MODES)}, "
+                    f"control_after_generate must be one of {list(w.CONTROL_MODES)}, "
                     f"got {value!r}"
                 )
             resolved = self.primitive_target(node.id, object_info)
@@ -1363,8 +1364,8 @@ class Workflow:
             if n.type == "PrimitiveNode"
         }
 
-        def widget_value(value: Any) -> Any:
-            if isinstance(value, str):
+        def widget_value(name: str, value: Any) -> Any:
+            if isinstance(value, str) and name == _FILENAME_WIDGET:
                 return _substitute_filename_tokens(value, now)
             # the frontend wraps array widget values so /prompt can't read them
             # as a [node_id, slot] link
@@ -1404,7 +1405,7 @@ class Workflow:
                     **{n: v for n, v in zip(names, node.widgets_values, strict=True) if n in declared},
                 }
             inputs: dict[str, Any] = {
-                k: widget_value(v)
+                k: widget_value(k, v)
                 for k, v in named_widgets.items()
                 if not k.endswith(w.SYNTHETIC_SUFFIXES)
             }
@@ -1421,7 +1422,7 @@ class Workflow:
                 # key would drop the input without erroring
                 key = w.autogrow_api_key(schema, slot.name) or slot.name
                 if origin_id in primitive_values:
-                    inputs[key] = widget_value(primitive_values[origin_id])
+                    inputs[key] = widget_value(key, primitive_values[origin_id])
                 elif self.nodes[origin_id].mode != MODE_MUTE:
                     # a muted source is left out, as the browser does: an optional input
                     # runs empty, a widget input keeps its own value

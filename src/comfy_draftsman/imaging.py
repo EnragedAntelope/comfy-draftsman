@@ -25,6 +25,7 @@ from PIL import Image as PILImage
 _PASSTHROUGH_FORMATS = {"png", "jpeg", "webp", "gif"}
 _ALREADY_LOSSY = {"jpeg", "webp", "gif"}
 JPEG_QUALITY = 85
+FULL_QUALITY = 95  # full resolution was asked for to judge grain, which q85 smears
 # An opaque PNG render at even 640px is ~500KB; JPEG q85 is ~10x smaller, so
 # big opaque PNGs re-encode even when no resize is needed.
 REENCODE_THRESHOLD = 256 * 1024
@@ -63,13 +64,18 @@ def downscale_image(data: bytes, max_dim: int | None) -> tuple[bytes, str, int, 
         return buf.getvalue(), "png", img.width, img.height
     if img.mode not in ("RGB", "L"):
         img = img.convert("RGB")
-    img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    if max_dim:
+        img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+    else:
+        img.save(buf, format="JPEG", quality=FULL_QUALITY, subsampling=0)
     return buf.getvalue(), "jpeg", img.width, img.height
 
 
 # --- sweep contact sheets ------------------------------------------------------
 
-LABEL_H = 18
+LABEL_FONT = 17
+LABEL_LINE = 21
+LABEL_H = 2 * LABEL_LINE + 4
 CROP_MAX = 512  # per side; a crop tile is only useful at 1:1, so it is capped, never scaled
 INLINE_MAX = 1568  # a larger image gets downscaled by the client anyway
 
@@ -79,8 +85,9 @@ def contact_sheet(
 ) -> PILImage.Image:
     """Grid of labelled cells, one row per list. ``thumb`` fits every image into a
     square of that size; ``None`` keeps them at 1:1. Cells are sized to the largest
-    image AFTER fitting, so portrait/landscape renders don't sit in square cells."""
-    from PIL import ImageDraw
+    image AFTER fitting, so portrait/landscape renders don't sit in square cells.
+    A label has two lines, split at its newline, each cut to the cell's width."""
+    from PIL import ImageDraw, ImageFont
 
     tiles: list[list[tuple[PILImage.Image | None, str]]] = []
     for row in rows:
@@ -97,12 +104,19 @@ def contact_sheet(
     ncols = max(len(r) for r in tiles)
     sheet = PILImage.new("RGB", (ncols * cell_w, len(tiles) * cell_h), (24, 24, 24))
     draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.load_default(size=LABEL_FONT)
+    except TypeError:  # Pillow 10.0 has one fixed size
+        font = ImageFont.load_default()
     for r, row in enumerate(tiles):
         for c, (tile, label) in enumerate(row):
             x, y = c * cell_w, r * cell_h
             if tile is not None:
                 sheet.paste(tile, (x, y))
-            draw.text((x + 3, y + cell_h - LABEL_H + 3), label[: cell_w // 6], fill=(230, 230, 230))
+            for i, line in enumerate(label.split("\n")[:2]):
+                while line and draw.textlength(line, font=font) > cell_w - 8:
+                    line = line[:-1]
+                draw.text((x + 3, y + cell_h - LABEL_H + 2 + i * LABEL_LINE), line, font=font, fill=(230, 230, 230))
     return sheet
 
 
