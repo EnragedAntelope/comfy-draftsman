@@ -104,7 +104,10 @@ def contact_sheet(
     ncols = max(len(r) for r in tiles)
     sheet = PILImage.new("RGB", (ncols * cell_w, len(tiles) * cell_h), (24, 24, 24))
     draw = ImageDraw.Draw(sheet)
-    font = ImageFont.load_default(size=LABEL_FONT)
+    try:
+        font = ImageFont.load_default(size=LABEL_FONT)
+    except TypeError:  # Pillow 10.0 has one fixed size
+        font = ImageFont.load_default()
     for r, row in enumerate(tiles):
         for c, (tile, label) in enumerate(row):
             x, y = c * cell_w, r * cell_h

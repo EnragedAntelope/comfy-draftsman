@@ -29,7 +29,6 @@
   re-encoded view says so in `note`. `save_output` still copies the exact file.
 - A finding on a node inside a subgraph names it `#<instance>:<inner>`. It used an
   internal id that is in no file and changed when a node was added.
-- Pillow 10.1 or newer is required (it was 10.0).
 
 ## 0.25.26 - workflow sharing feedback
 
