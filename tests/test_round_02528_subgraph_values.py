@@ -1,0 +1,273 @@
+"""0.25.28: a subgraph instance's own values are what runs. Files saved by frontend
+1.46.3 and later keep each exposed setting on the instance, one value per boundary
+input that feeds an inner widget; older files list them in properties.proxyWidgets."""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+from comfy_draftsman import server
+from comfy_draftsman.graph.model import Workflow
+from comfy_draftsman.graph.subgraph import host_widgets
+from comfy_draftsman.graph.validate import validate
+
+OUTER, INNER = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+
+
+@pytest.fixture(scope="module")
+def oi():
+    with open("tests/fixtures/object_info_trimmed.json", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _widget(name, kind, link=None):
+    return {"name": name, "type": kind, "widget": {"name": name}, "link": link}
+
+
+def _link(lid, origin, oslot, target, tslot, kind="INT"):
+    return {"id": lid, "origin_id": origin, "origin_slot": oslot, "target_id": target, "target_slot": tslot, "type": kind}
+
+
+def _definition():
+    """seed, steps -> KSampler #3; latent (no widget) sits between them."""
+    return {
+        "id": OUTER, "name": "Mini",
+        "inputs": [
+            {"name": "seed", "type": "INT", "linkIds": [31]},
+            {"name": "latent", "type": "LATENT", "linkIds": [30]},
+            {"name": "steps", "label": "quality", "type": "INT", "linkIds": [32]},
+        ],
+        "outputs": [{"name": "LATENT", "type": "LATENT", "linkIds": [16]}],
+        "nodes": [{
+            "id": 3, "type": "KSampler", "widgets_values": [42, "randomize", 20, 8.0, "euler", "normal", 1.0],
+            "inputs": [
+                {"name": "model", "type": "MODEL", "link": None}, {"name": "positive", "type": "CONDITIONING", "link": None},
+                {"name": "negative", "type": "CONDITIONING", "link": None}, {"name": "latent_image", "type": "LATENT", "link": 30},
+                _widget("seed", "INT", 31), _widget("steps", "INT", 32),
+            ],
+            "outputs": [{"name": "LATENT", "type": "LATENT", "links": [16]}],
+        }],
+        "links": [_link(16, 3, 0, -20, 0, "LATENT"), _link(30, -10, 1, 3, 3, "LATENT"), _link(31, -10, 0, 3, 4), _link(32, -10, 2, 3, 5)],
+    }
+
+
+def _instance(nid=1, values=(777, 9), **extra):
+    return {
+        "id": nid, "type": OUTER, "pos": [0, 0], "size": [200, 100], "properties": {},
+        # the editor omits inputs it did not draw as sockets
+        "inputs": [{"name": "latent", "type": "LATENT", "link": None}],
+        "outputs": [{"name": "LATENT", "type": "LATENT", "links": []}], "widgets_values": list(values), **extra,
+    }
+
+
+def _wf(*instances, definitions=None, nodes=(), links=()):
+    return Workflow.from_ui(copy.deepcopy({
+        "nodes": [*(instances or [_instance()]), *nodes], "links": list(links), "version": 0.4,
+        "definitions": {"subgraphs": definitions or [_definition()]},
+    }))
+
+
+def _sampler(wf, oi, n=0):
+    return [e["inputs"] for e in wf.to_api(oi).values() if e["class_type"] == "KSampler"][n]
+
+
+def _edit(wf, oi, *ops):
+    applied: list[str] = []
+    server._apply_ops(wf, list(ops), oi, applied, set())
+    return applied
+
+
+# --- what runs ---------------------------------------------------------------
+
+
+def test_instance_values_run_not_the_inner_ones(oi):
+    ks = _sampler(_wf(), oi)
+    assert (ks["seed"], ks["steps"]) == (777, 9)
+    assert ks["cfg"] == 8.0  # not exposed: the inner value holds
+
+
+def test_two_instances_keep_their_own_values(oi):
+    wf = _wf(_instance(1, (1, 5)), _instance(2, (2, 6)))
+    assert [(k["seed"], k["steps"]) for k in (_sampler(wf, oi, 0), _sampler(wf, oi, 1))] == [(1, 5), (2, 6)]
+
+
+@pytest.mark.parametrize("values, seed, steps", [((), 42, 20), ((777,), 777, 20), ((None, 9), 42, 9)])
+def test_a_missing_or_null_value_falls_back_to_the_inner_one(oi, values, seed, steps):
+    ks = _sampler(_wf(_instance(values=values)), oi)
+    assert (ks["seed"], ks["steps"]) == (seed, steps)
+
+
+def test_a_linked_input_beats_the_instance_value(oi):
+    source = {"id": 5, "type": "PrimitiveInt", "outputs": [{"name": "INT", "type": "INT", "links": [40]}], "widgets_values": [3, "fixed"]}
+    inst = _instance(inputs=[_widget("steps", "INT", 40)])
+    schema = {"input": {"required": {"value": ["INT", {}]}}, "input_order": {"required": ["value"]},
+              "output": ["INT"], "output_name": ["INT"], "python_module": "comfy_extras.nodes_primitive"}
+    ks = _sampler(_wf(inst, nodes=[source], links=[[40, 5, 0, 1, 0, "INT"]]), {**oi, "PrimitiveInt": schema})
+    assert ks["steps"] == ["5", 0] and ks["seed"] == 777
+
+
+def test_one_input_feeding_two_widgets_sets_both(oi):
+    sg = _definition()
+    second = copy.deepcopy(sg["nodes"][0]) | {"id": 4}
+    second["inputs"] = [dict(i, link=33 if i["name"] == "steps" else None) for i in second["inputs"]]
+    sg["nodes"].append(second)
+    sg["links"].append(_link(33, -10, 2, 4, 5))
+    sg["inputs"][2]["linkIds"].append(33)
+    wf = _wf(definitions=[sg])
+    assert [_sampler(wf, oi, n)["steps"] for n in (0, 1)] == [9, 9]
+
+
+def test_values_pass_into_a_nested_instance(oi):
+    outer = _definition()
+    nested = outer | {"id": INNER, "name": "Deep"}
+    inner_instance = _instance(7, (1, 2), type=INNER, inputs=[_widget("seed", "INT", 51), _widget("steps", "INT", None)])
+    wrap = {
+        "id": OUTER, "name": "Wrap", "inputs": [{"name": "noise", "type": "INT", "linkIds": [51]}],
+        "outputs": [], "nodes": [inner_instance], "links": [_link(51, -10, 0, 7, 0)],
+    }
+    wf = _wf(_instance(values=(999,)), definitions=[wrap, nested])
+    ks = _sampler(wf, oi)
+    assert (ks["seed"], ks["steps"]) == (999, 2)  # from outside; from the nested instance
+
+
+def test_a_leftover_link_does_not_feed_an_input(oi):
+    """image_qwen_Image_2512 as shipped: a step count still linked into the seed slot."""
+    sg = _definition()
+    sg["nodes"].append({"id": 6, "type": "KSampler", "outputs": [{"name": "LATENT", "type": "LATENT", "links": [15]}],
+                        "inputs": [], "widgets_values": [1, "fixed", 4, 1.0, "euler", "simple", 1.0]})
+    sg["links"].insert(0, _link(15, 6, 0, 3, 4))  # the seed input itself names link 31
+    ks = next(e["inputs"] for e in _wf(definitions=[sg]).to_api(oi).values() if e["inputs"].get("cfg") == 8.0)
+    assert ks["seed"] == 777
+
+
+def test_old_and_new_files_describe_the_same_widgets():
+    sg = _definition()
+    new = host_widgets(sg, {OUTER: sg})
+    old = host_widgets(sg, {OUTER: sg}, {"proxyWidgets": [["3", "seed"], ["3", "steps"], ["99", "gone"]]})
+    assert [h.name for h in new] == ["seed", "steps"]
+    assert old[:2] == new and old[2] is None  # a removed inner node keeps its position
+
+
+def test_a_definition_that_contains_itself_does_not_hang():
+    sg = _definition()
+    sg["nodes"][0] = _instance(3, (), inputs=[_widget("seed", "INT", 31)])
+    sg["links"] = [_link(31, -10, 0, 3, 0)]
+    assert host_widgets(sg, {OUTER: sg}) == []
+
+
+# --- edits -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op", [{"input": "steps"}, {"input": "quality"}, {"index": 1}])
+def test_set_widget_on_the_instance_reaches_the_run(oi, op):
+    wf = _wf()
+    applied = _edit(wf, oi, {"op": "set_widget", "node_id": 1, "value": 12, **op})
+    assert wf.nodes[1].widgets_values == [777, 12] and "steps" in applied[0]
+    assert _sampler(wf, oi)["steps"] == 12
+
+
+def test_instance_writes_are_checked_like_the_inner_widget(oi):
+    wf = _wf()
+    with pytest.raises(ValueError, match=r"KSampler #3 inside the subgraph.*steps"):
+        _edit(wf, oi, {"op": "set_widget", "node_id": 1, "input": "steps", "value": 0})
+    with pytest.raises(ValueError, match="itself holds"):
+        _edit(wf, oi, {"op": "set_widget", "node_id": 1, "input": "cfg", "value": 3.0})
+
+
+def test_replace_in_widget_edits_the_instance_text(oi):
+    sg = _definition()
+    sg["nodes"] = [{"id": 3, "type": "CLIPTextEncode", "widgets_values": ["inner"], "outputs": [],
+                    "inputs": [{"name": "clip", "type": "CLIP", "link": None}, _widget("text", "STRING", 31)]}]
+    sg["inputs"], sg["links"] = [{"name": "prompt", "type": "STRING", "linkIds": [31]}], [_link(31, -10, 0, 3, 1, "STRING")]
+    wf = _wf(_instance(values=["a red car"]), definitions=[sg])
+    _edit(wf, oi, {"op": "replace_in_widget", "node_id": 1, "input": "prompt", "old": "red", "new": "blue"})
+    assert wf.nodes[1].widgets_values == ["a blue car"]
+
+
+def test_a_definition_write_no_run_would_see_is_refused(oi):
+    wf = _wf()
+    op = {"op": "set_widget_in_definition", "definition_id": OUTER, "node_id": 3, "input": "steps", "value": 30}
+    with pytest.raises(ValueError, match=r"set_widget with node_id=1 input='steps'"):
+        _edit(wf, oi, op)
+    assert "NOTE" in _edit(wf, oi, {**op, "force": True})[0]
+    assert "NOTE" not in _edit(wf, oi, {**op, "input": "cfg", "value": 3.0})[0]  # not exposed: this is what runs
+    assert _sampler(wf, oi)["cfg"] == 3.0
+
+
+def test_a_definition_write_some_instances_use_says_which_do_not(oi):
+    wf = _wf(_instance(1), _instance(2, ()))
+    note = _edit(wf, oi, {"op": "set_widget_in_definition", "definition_id": OUTER, "node_id": 3, "input": "steps", "value": 30})[0]
+    assert "node_id=1 input='steps'" in note and "node_id=2" not in note
+    assert [_sampler(wf, oi, n)["steps"] for n in (0, 1)] == [9, 30]
+
+
+def test_removing_an_inner_node_keeps_the_other_values_in_place(oi):
+    sg = _definition()
+    sg["nodes"].append({"id": 4, "type": "EmptyLatentImage", "widgets_values": [512, 512, 1], "outputs": [],
+                        "inputs": [_widget("width", "INT", 33)]})
+    sg["inputs"].insert(0, {"name": "width", "type": "INT", "linkIds": [33]})
+    sg["links"] = [_link(16, 3, 0, -20, 0, "LATENT"), _link(33, -10, 0, 4, 0), _link(31, -10, 1, 3, 4), _link(32, -10, 3, 3, 5)]
+    wf = _wf(_instance(values=(1024, 777, 9)), definitions=[sg])
+    _edit(wf, oi, {"op": "remove_node_from_definition", "definition_id": OUTER, "node_id": 4})
+    assert wf.nodes[1].widgets_values == [777, 9]
+    assert _sampler(wf, oi)["steps"] == 9
+
+
+# --- seeds, import, reporting ------------------------------------------------
+
+
+def test_the_instance_seed_rolls_by_the_inner_control(oi):
+    wf = _wf()
+    changes: list[str] = []
+    assert wf.apply_seed_control(oi, changes)
+    seed, steps = wf.nodes[1].widgets_values
+    assert seed != 777 and steps == 9 and changes[0].startswith("#1 seed: 777 -> ")
+    linked = _wf(_instance(inputs=[_widget("seed", "INT", 40)]), nodes=[{"id": 5, "type": "Reroute", "outputs": [
+        {"name": "", "type": "*", "links": [40]}]}], links=[[40, 5, 0, 1, 0, "INT"]])
+    linked.apply_seed_control(oi)
+    assert linked.nodes[1].widgets_values[0] == 777  # fed by a link, so the browser leaves it
+
+
+def test_import_settles_instance_values_by_name(oi):
+    data = {"nodes": [_instance(widgets_values_named={"seed": 777, "steps": 11})], "links": [],
+            "definitions": {"subgraphs": [_definition()]}}
+    realigned, conflicts = server._settle_named_values(data, Workflow.from_ui(data), oi)
+    assert not realigned and "steps 9 here, 11 in the browser" in conflicts[0]
+    data["nodes"][0] = _instance(values=(9, 777), widgets_values_named={"steps": 9, "seed": 777})
+    wf = Workflow.from_ui(data)
+    assert server._settle_named_values(data, wf, oi)[0]
+    assert wf.nodes[1].widgets_values == [777, 9]
+
+
+def test_a_parameter_added_mid_list_realigns_by_name():
+    """CreateVideo gained chroma_subsampling before codec; no saved value differs, the
+    new name is just absent, so 'none' was read as the chroma setting."""
+    combo = lambda *o: ["COMBO", {"options": list(o), "default": o[0]}]  # noqa: E731
+    oi = {"CreateVideo": {"input": {"required": {"fps": ["FLOAT", {"default": 30.0}], "chroma": combo("auto", "444"),
+                                                 "codec": combo("none", "h264")}},
+                          "input_order": {"required": ["fps", "chroma", "codec"]}, "output": ["VIDEO"],
+                          "output_name": ["VIDEO"], "python_module": "nodes"}}
+    raw = {"id": 1, "type": "CreateVideo", "widgets_values": [30, "none"], "widgets_values_named": {"fps": 30, "codec": "none"}}
+    wf = Workflow.from_ui({"nodes": [raw], "links": []})
+    assert server._settle_named_values({"nodes": [raw]}, wf, oi)[0]
+    assert wf.nodes[1].widgets_values == [30, "auto", "none"]
+
+
+def test_validate_reads_the_value_that_runs(oi):
+    assert not any(f.get("input") == "steps" for f in validate(_wf(), oi))
+    bad = validate(_wf(_instance(values=(777, "many"))), oi)
+    assert any(f.get("input") == "steps" and f["level"] == "error" for f in bad)
+
+
+async def test_inspect_names_the_instance_values(oi, monkeypatch):
+    async def info(*_a, **_k):
+        return oi
+
+    monkeypatch.setattr(server, "_object_info", info)
+    monkeypatch.setattr(server, "_wf", lambda _id: _wf())
+    monkeypatch.setattr(server, "_session", lambda: type("S", (), {"title": staticmethod(lambda _i: "t")})())
+    out = await server.inspect_workflow("x")
+    assert out["nodes"][0]["widget_names"] == ["seed", "steps"]

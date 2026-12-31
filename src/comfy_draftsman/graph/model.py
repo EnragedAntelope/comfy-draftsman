@@ -1268,12 +1268,33 @@ class Workflow:
         if def_id not in defs:
             raise KeyError(f"no subgraph definition with id {def_id!r}")
 
+        from .subgraph import host_widgets
+
         ui = wf.to_ui()
         definition = defs[def_id]
+        before = [h.name for h in host_widgets(definition, defs) if h]
         definition["nodes"] = ui["nodes"]
         definition["links"] = _definition_links(ui["links"], definition.get("links") or [])
         # preserve existing name, inputs, outputs — do not overwrite
-
+        after = [h.name for h in host_widgets(definition, defs) if h]
+        if before == after:
+            return
+        # an exposed setting lost its inner widget: an instance's values are one per
+        # setting that still has one, so drop that value or the later ones shift
+        nested = [raw for sg in defs.values() for raw in sg.get("nodes") or [] if raw.get("type") == def_id]
+        for inst in [*(n for n in self.nodes.values() if n.type == def_id), *nested]:
+            is_raw = isinstance(inst, dict)
+            properties = inst.get("properties") if is_raw else inst.properties
+            values = inst.get("widgets_values") if is_raw else inst.widgets_values
+            if (properties or {}).get("proxyWidgets") or not isinstance(values, list) or len(values) != len(before):
+                continue
+            held = dict(zip(before, values, strict=True))
+            kept = [held.get(name) for name in after]
+            if is_raw:
+                inst["widgets_values"] = kept
+                inst.pop("widgets_values_named", None)
+            else:
+                inst.widgets_values = kept
 
     # --- serialization ---
 
@@ -1438,7 +1459,11 @@ class Workflow:
         widgets_values in place. Returns True if any seed changed; ``changes``
         collects one "#id name: old -> new" line per rolled value."""
         changed = False
+        defs = self.subgraph_defs()
         for node in self.nodes.values():
+            if node.type in defs and node.mode == MODE_NORMAL:
+                changed |= self._roll_instance_seeds(node, defs, object_info, changes)
+                continue
             old = list(node.widgets_values) if isinstance(node.widgets_values, list) else None
             if node.type == PRIMITIVE_TYPE:
                 if not self.roll_primitive_control(node, object_info):
@@ -1461,6 +1486,45 @@ class Workflow:
                     if a != b:
                         label = names[i] if i < len(names) else f"widgets_values[{i}]"
                         changes.append(f"#{node.id} {label}: {_short(a)} -> {_short(b)}")
+        return changed
+
+    def _roll_instance_seeds(
+        self,
+        node: Node,
+        defs: dict[str, dict[str, Any]],
+        object_info: dict[str, Any],
+        changes: list[str] | None,
+    ) -> bool:
+        """Roll the seeds a subgraph instance holds. As in the browser, the instance
+        has the value and the inner widget's control_after_generate has the mode."""
+        from .subgraph import host_widgets
+
+        if not isinstance(node.widgets_values, list):
+            return False
+        changed = False
+        for i, host in enumerate(host_widgets(defs[node.type], defs, node.properties)):
+            if host is None or i >= len(node.widgets_values) or host.node.get("type") not in object_info:
+                continue
+            fed = node.input_by_name(host.name)
+            old, saved = node.widgets_values[i], host.node.get("widgets_values")
+            if not isinstance(old, int) or isinstance(old, bool) or not isinstance(saved, list) or (
+                fed is not None and fed.link is not None
+            ):
+                continue
+            kind = str(host.node["type"])
+            sockets = {str(slot.get("name")) for slot in host.node.get("inputs") or []}
+            names = w.widget_slot_names(kind, object_info, saved, sockets)[: len(saved)]
+            if host.node_widget not in names:
+                continue
+            at = names.index(host.node_widget)
+            rolled, _ = w.roll_seed_controls(
+                kind, [*saved[:at], old, *saved[at + 1:]], object_info, socket_names=sockets
+            )
+            if rolled[at] != old:
+                node.widgets_values[i] = rolled[at]
+                changed = True
+                if changes is not None:
+                    changes.append(f"#{node.id} {host.name}: {_short(old)} -> {_short(rolled[at])}")
         return changed
 
     def roll_primitive_control(

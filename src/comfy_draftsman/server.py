@@ -50,7 +50,7 @@ from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
-from .graph.subgraph import flatten
+from .graph.subgraph import HostWidget, flatten, host_widgets, input_targets
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
@@ -1232,11 +1232,29 @@ def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[
                 moved.append(f"{where}.{name}: {values[i]} -> {new}")
                 values[i] = new
 
+    defs = wf.subgraph_defs()
+
+    def fix_instance(where: str, kind: str, values: Any, properties: Any) -> None:
+        for i, host in enumerate(host_widgets(defs[kind], defs, properties)):
+            if host is None or not isinstance(values, list) or i >= len(values):
+                continue
+            new = listed_spelling(
+                str(host.node.get("type")), host.node_widget, values[i], object_info,
+                host.node.get("widgets_values"), _raw_sockets(host.node),
+            )
+            if new != values[i]:
+                moved.append(f"{where}.{host.name}: {values[i]} -> {new}")
+                values[i] = new
+
     for n in wf.nodes.values():
+        if n.type in defs:
+            fix_instance(f"#{n.id}", n.type, n.widgets_values, n.properties)
         fix(f"#{n.id}", n.type, n.widgets_values, n.properties, {s.name for s in n.inputs})
-    for sg in wf.subgraph_defs().values():
+    for sg in defs.values():
         for raw in sg.get("nodes") or []:
             before = len(moved)
+            if raw.get("type") in defs:
+                fix_instance(f"{sg.get('name')} #{raw.get('id')}", raw["type"], raw.get("widgets_values"), raw.get("properties"))
             fix(f"{sg.get('name')} #{raw.get('id')}", str(raw.get("type")), raw.get("widgets_values"), raw.get("properties"), _raw_sockets(raw))
             if len(moved) > before:
                 raw.pop("widgets_values_named", None)  # the browser may prefer it: now stale
@@ -1253,25 +1271,37 @@ def _settle_named_values(
     realigned: list[str] = []
     conflicts: list[str] = []
     places = [("", raw) for raw in data.get("nodes") or []]
-    for sg in wf.subgraph_defs().values():
+    defs = wf.subgraph_defs()
+    for sg in defs.values():
         places += [(f"{sg.get('name')} ", raw) for raw in sg.get("nodes") or []]
     for where, raw in places:
         if not isinstance(raw, dict):
             continue
         saved, values = raw.get("widgets_values_named"), raw.get("widgets_values")
         kind = str(raw.get("type"))
-        if not isinstance(saved, dict) or not isinstance(values, list) or kind not in object_info:
+        if not isinstance(saved, dict) or not isinstance(values, list) or (kind not in object_info and kind not in defs):
             continue
-        names = _raw_names(raw, object_info)
+        rebuilt: list[Any] | None = None
+        if kind in defs:  # a subgraph instance: its names are the definition's inputs
+            names: list[str] | None = [
+                h.name if h else "" for h in host_widgets(defs[kind], defs, raw.get("properties"))
+            ]
+            kind = f"subgraph {defs[kind].get('name')!r}"
+            if names and names != list(saved) and list(saved.values()) == values and set(names) <= set(saved):
+                rebuilt = [saved[n] for n in names]
+        else:
+            names = _raw_names(raw, object_info)
+            # a position whose name the file never saved is a parameter added since,
+            # so it and everything after it reads as its neighbour
+            if (names is None or any(n not in saved or saved[n] != v for n, v in zip(names, values, strict=False))) and (
+                saved_widget_names(raw.get("properties"), values, kind) is None
+            ):
+                rebuilt = realign_by_name(kind, values, saved, object_info, _raw_sockets(raw))
         differs = [
             (n, v) for n, v in zip(names or [], values, strict=False) if n in saved and saved[n] != v
         ]
-        if names is not None and not differs:
-            continue
         label = f"{where}#{raw.get('id')} {kind}"
-        if saved_widget_names(raw.get("properties"), values, kind) is None and (
-            rebuilt := realign_by_name(kind, values, saved, object_info, _raw_sockets(raw))
-        ):
+        if rebuilt is not None and rebuilt != values:
             if where:
                 raw["widgets_values"] = rebuilt
             else:
@@ -1914,6 +1944,9 @@ async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
         # the names set_widget takes, in widgets order - positions alone invite index writes
         if names := _widget_names(n.type, n.widgets_values, n.properties, {s.name for s in n.inputs}, object_info):
             entry["widget_names"] = names
+        elif n.type in subgraphs and n.widgets_values:
+            layout = host_widgets(subgraphs[n.type], subgraphs, n.properties)
+            entry["widget_names"] = [h.name if h else None for h in layout][: len(n.widgets_values)]
         entry["pos"] = [round(v) for v in n.pos[:2]]
         entry["size"] = [round(v) for v in n.size[:2]]
         if n.flags.get("collapsed"):
@@ -1933,7 +1966,8 @@ async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
         summary["subgraphs"] = [_subgraph_summary(sg, wf, object_info) for sg in subgraphs.values()]
         summary["subgraph_note"] = (
             "subgraph instances run FLATTENED - validate/run/export expand them "
-            "automatically. Edit internals in place with edit_workflow's "
+            "automatically. An instance listing widget_names holds those values itself: "
+            "change them with set_widget on the instance. Edit the rest in place with edit_workflow's "
             "definition-scoped ops (set_widget_in_definition, connect_in_definition, "
             "add_node_to_definition, remove_node_from_definition, "
             "set_title_in_definition, set_mode_in_definition), passing the "
@@ -1984,69 +2018,112 @@ _OP_SPECS: dict[str, tuple[set[str], set[str]]] = {
 }
 
 
-def _inner_owner(sg: dict[str, Any], node: Any, name: str) -> int | None:
-    """Inner node id holding widget ``name`` of a subgraph instance: its
-    proxyWidgets entry, else whatever the same-named boundary input feeds."""
-    for pair in (node.properties or {}).get("proxyWidgets") or []:
-        if isinstance(pair, list | tuple) and len(pair) >= 2 and pair[1] == name and str(pair[0]).isdigit():
-            return int(pair[0])
-    slot = next((k for k, i in enumerate(sg.get("inputs") or []) if i.get("name") == name), None)
-    for ln in sg.get("links") or []:
-        oid, oslot, tid = (
-            (ln.get("origin_id"), ln.get("origin_slot"), ln.get("target_id"))
-            if isinstance(ln, dict) else (ln[1], ln[2], ln[3])
-        )
-        if slot is not None and oid == -10 and oslot == slot and tid is not None:
-            return int(tid)
-    return None
-
-
-def _check_subgraph_write(wf: Workflow, node: Any, op: dict[str, Any]) -> None:
-    """A subgraph instance has no schema of its own: a by-name write can't land
-    on it, and a raw index write only runs when it lines up with a live
-    proxyWidgets entry (flatten ignores the rest). Raise with the op that works."""
-    sg = wf.subgraph_defs().get(node.type)
+def _instance_widget(wf: Workflow, node: Any, op: dict[str, Any]) -> tuple[int, HostWidget] | None:
+    """Where a set_widget/replace_in_widget on a subgraph instance lands: (position,
+    what it sets); None for an ordinary node. An instance holds a value for some of the
+    settings its definition exposes, and that value is what runs. Where it holds none
+    the inner node's own value runs, so the error names the op that changes that one."""
+    defs = wf.subgraph_defs()
+    sg = defs.get(node.type)
     if sg is None:
-        return
-    proxies = (node.properties or {}).get("proxyWidgets") or []
-    pos = op.get("index")
-    if pos is not None and 0 <= int(pos) < len(proxies) and str(proxies[int(pos)][0]).isdigit():
-        return
-    name = op.get("input") or (proxies[int(pos)][1] if pos is not None and 0 <= int(pos) < len(proxies) else None)
-    owner = _inner_owner(sg, node, name) if name else None
+        return None
+    layout = host_widgets(sg, defs, node.properties)
+    values = node.widgets_values if isinstance(node.widgets_values, list) else []
+    name = op.get("input")
+    if "index" in op:
+        pos = int(op["index"])
+        hit = layout[pos] if 0 <= pos < len(layout) else None
+        name = hit.name if hit else None
+    else:
+        found = [i for i, h in enumerate(layout) if h is not None and h.name == name]
+        if not found:  # the editor shows an input's label, not its name
+            labels = {i.get("label"): i.get("name") for i in sg.get("inputs") or [] if i.get("label")}
+            found = [i for i, h in enumerate(layout) if h is not None and h.name == labels.get(name)]
+        if len(found) > 1:
+            raise ValueError(f"#{node.id} has {len(found)} widgets named {name!r}; pass one 'index' of {found} instead")
+        pos = found[0] if found else -1
+        hit = layout[pos] if found else None
+    # an index write may fill a null; by name a hole still means the inner value runs
+    if hit is not None and 0 <= pos < len(values) and ("index" in op or values[pos] is not None):
+        return pos, hit
+    if hit is not None:
+        where = f"node_id={hit.inner_id}, input={hit.widget!r}"
+    else:
+        owner = next(
+            ((inner_id, slot) for k, targets in input_targets(sg).items()
+             if (sg.get("inputs") or [])[k].get("name") == name for inner_id, slot in targets), None
+        ) if name else None
+        where = f"node_id={owner[0]}, input={name!r}" if owner else "the inner node id from inspect_workflow's 'subgraphs'"
+    held = [h.name for h, v in zip(layout, values, strict=False) if h is not None and v is not None]
     raise ValueError(
-        f"#{node.id} is a subgraph instance ({sg.get('name')!r}); its widgets live inside "
+        f"#{node.id} is a subgraph instance ({sg.get('name')!r}) and holds no value for this one; it lives inside "
         f"the definition, so this write would not reach the run. Use set_widget_in_definition "
-        f"with definition_id={sg.get('id')!r}, "
-        + (f"node_id={owner}, input={name!r}" if owner is not None else
-           "the inner node id from inspect_workflow's 'subgraphs'")
+        f"with definition_id={sg.get('id')!r}, {where}"
+        + (f". #{node.id} itself holds {held}" if held else "")
     )
 
 
+def _instance_value(host: HostWidget, node_id: int, op: dict[str, Any], object_info: dict[str, Any]) -> Any:
+    """The op's value as the widget it finally sets takes it, checked against it."""
+    class_type, values = str(host.node.get("type")), host.node.get("widgets_values")
+    sockets = _raw_sockets(host.node)
+    value = listed_spelling(class_type, host.node_widget, op["value"], object_info, values, sockets)
+    if not op.get("force") and (
+        problem := check_widget_value(class_type, host.node_widget, value, object_info, values, sockets)
+    ):
+        raise ValueError(f"#{node_id}.{host.name} sets {class_type} #{host.node.get('id')} inside the subgraph: {problem}")
+    return value
+
+
+def _definition_write_note(wf: Workflow, def_id: str, inner_id: int, widget: str, forced: bool) -> str:
+    """A definition's widget is only a default where an instance holds its own value.
+    Refuse a write that no run would see; note one that only some instances see."""
+    defs = wf.subgraph_defs()
+    holding: list[tuple[int, str]] = []
+    others = 0
+    nested = 0
+    for node in wf.nodes.values():
+        if node.type != def_id:
+            continue
+        values = node.widgets_values if isinstance(node.widgets_values, list) else []
+        layout = host_widgets(defs[def_id], defs, node.properties)
+        name = next((
+            h.name for h, v in zip(layout, values, strict=False)
+            if h is not None and v is not None and h.inner_id == inner_id and h.widget == widget
+        ), None)
+        if name is None:
+            others += 1
+        else:
+            holding.append((node.id, name))
+    for sg in defs.values():
+        nested += sum(raw.get("type") == def_id for raw in sg.get("nodes") or [])
+    if not holding:
+        return ""
+    ops = ", ".join(f"node_id={nid} input={name!r}" for nid, name in holding[:4])
+    if not others and not nested and not forced:
+        raise ValueError(
+            f"this would not change the run: the subgraph node holds its own value for #{inner_id}.{widget}, "
+            f"and that one runs, here and in the browser. Use set_widget with {ops} "
+            '("force": true writes the definition\'s default anyway)'
+        )
+    return f" - NOTE: not used by the instances that hold their own value (set_widget {ops})"
+
+
 def _index_write_value(
-    wf: Workflow, node: Any, pos: int, op: dict[str, Any], object_info: dict[str, Any]
+    node: Any, pos: int, op: dict[str, Any], object_info: dict[str, Any]
 ) -> tuple[Any, str | None]:
     """An index write, checked like a by-name write wherever the position maps
-    to a known widget (a subgraph instance's proxy entry maps to its inner node):
-    (value to store, widget name). Unmappable positions pass raw with name None."""
+    to a known widget: (value to store, widget name). Unmappable positions pass raw
+    with name None."""
     value = op["value"]
-    sg = wf.subgraph_defs().get(node.type)
-    if sg is not None:  # _check_subgraph_write let it through, so the proxy entry exists
-        inner_id, name = node.properties["proxyWidgets"][pos][:2]
-        inner = next((n for n in sg.get("nodes") or [] if str(n.get("id")) == str(inner_id)), None)
-        if inner is None:
-            return value, None
-        class_type, values = str(inner.get("type")), inner.get("widgets_values")
-        sockets = _raw_sockets(inner)
-    elif node.type in VIRTUAL_TYPES:
+    if node.type in VIRTUAL_TYPES:
         return value, None
-    else:
-        class_type, values = node.type, node.widgets_values
-        sockets = {slot.name for slot in node.inputs}
-        names = _widget_names(class_type, values, node.properties, sockets, object_info)
-        if not names or pos >= len(names):
-            return value, None
-        name = names[pos]
+    class_type, values = node.type, node.widgets_values
+    sockets = {slot.name for slot in node.inputs}
+    names = _widget_names(class_type, values, node.properties, sockets, object_info)
+    if not names or pos >= len(names):
+        return value, None
+    name = names[pos]
     value = listed_spelling(class_type, name, value, object_info, values, sockets)
     if not op.get("force") and (problem := check_widget_value(class_type, name, value, object_info, values, sockets)):
         hint = "" if "force" in problem else (
@@ -2063,10 +2140,12 @@ def _replace_as_set_widget(
     every set_widget check. ``old`` must match exactly once: a silent
     replace-first on an ambiguous match edits the wrong sentence."""
     node = wf.nodes[int(op["node_id"])]
-    _check_subgraph_write(wf, node, op)
+    held = _instance_widget(wf, node, op)
     where = f"#{node.id}.{op['input']}"
-    if node.type in NOTE_TYPES:
-        named: dict[str, Any] = {"text": (node.widgets_values or [""])[0]}
+    if held is not None:
+        named: dict[str, Any] = {op["input"]: node.widgets_values[held[0]]}
+    elif node.type in NOTE_TYPES:
+        named = {"text": (node.widgets_values or [""])[0]}
     else:
         try:
             named = widgets_to_named(node.type, node.widgets_values, object_info)
@@ -2483,7 +2562,15 @@ def _apply_ops(
                     f"operation {index} (set_widget): pass exactly one of 'input' (by "
                     "name) or 'index' (raw widgets_values position)"
                 )
-            _check_subgraph_write(wf, node, op)
+            if (held := _instance_widget(wf, node, op)) is not None:
+                pos, host = held
+                node.widgets_values[pos] = value = _instance_value(host, node_id, op, object_info)
+                touched.add(node_id)
+                applied.append(
+                    f"set #{node_id} widgets_values[{pos}] = {_clip(value)!r} ({host.name})" if "index" in op
+                    else f"set #{node_id}.{host.name} = {_clip(value)!r} (on the subgraph node)"
+                )
+                continue
             if "index" in op:
                 # raw positional write for widgets the name mapping can't see
                 # (pack JS widgets, reordered packs): no check, no round-trip
@@ -2498,7 +2585,7 @@ def _apply_ops(
                         f"{node.type} #{node_id}: index {pos} out of range "
                         f"(widgets_values has {len(values)})"
                     )
-                value, name = _index_write_value(wf, node, pos, op, object_info)
+                value, name = _index_write_value(node, pos, op, object_info)
                 values[pos] = value
                 touched.add(node_id)
                 applied.append(
@@ -2745,6 +2832,7 @@ def _apply_ops(
                 )
             inner_wf = wf.subgraph_as_workflow(def_id)
             inner_node = inner_wf.nodes[inner_nid]
+            unused = _definition_write_note(wf, def_id, inner_nid, input_name, bool(op.get("force")))
             if not op.get("force") and inner_node.type not in NOTE_TYPES:
                 problem = check_widget_value(
                     inner_node.type, input_name, value, object_info,
@@ -2760,7 +2848,7 @@ def _apply_ops(
             wf.update_subgraph(def_id, inner_wf)
             touched.add(inner_nid)
             applied.append(
-                f"set_widget_in_definition: set #{inner_nid}.{input_name} = {_clip(value)!r} in definition {def_id}"
+                f"set_widget_in_definition: set #{inner_nid}.{input_name} = {_clip(value)!r} in definition {def_id}{unused}"
             )
 
 

@@ -13,16 +13,20 @@ e.g. 01_get_started_text_to_image):
 - The instance node exposes only SOME boundary inputs as sockets, so instance
   input slots are matched to def inputs BY NAME (never by position). Instance
   outputs mirror def outputs by name (positional fallback).
-- Widget promotion: instance properties.proxyWidgets is a list of
-  [innerNodeId(str), widgetName]; a non-empty instance widgets_values zips
-  positionally over proxyWidgets and overrides the inner nodes' own widget
-  values. Bundled templates ship an empty list (inner defaults hold).
-- A boundary input feeding an inner *widget* input that has no external link
-  simply falls back to the inner node's own widget value.
+- Exposed settings: the instance's widgets_values override the inner nodes' own
+  values, one per exposed widget. Which widget a position means depends on when
+  the FILE was saved, not on the ComfyUI version, so both forms stay supported:
+  - frontend 1.46.3 and later (ComfyUI 0.29.0): the boundary inputs that feed an
+    inner widget, in definition order (their ADR-SUBGRAPH-PROMOTION-0009);
+  - before that: properties.proxyWidgets, a list of [innerNodeId(str), widgetName].
+  `host_widgets` is the one place that knows this.
+- An instance without a value (bundled templates in the older form ship an empty
+  list) uses the inner node's own widget value.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from . import widgets as w
@@ -31,6 +35,124 @@ from .model import MODE_NORMAL, Link, Workflow
 BOUNDARY_INPUT = -10
 BOUNDARY_OUTPUT = -20
 MAX_DEPTH = 10
+
+
+@dataclass(frozen=True)
+class HostWidget:
+    """One position of a subgraph instance's widgets_values."""
+
+    name: str  # what set_widget's `input` takes
+    inner_id: int  # the node it feeds, one level in
+    widget: str  # that node's input or widget name
+    node: dict[str, Any]  # the node that finally holds the widget (saved form)
+    node_widget: str  # ... and its widget's name
+
+
+def input_targets(sg: dict[str, Any]) -> dict[int, list[tuple[Any, int]]]:
+    """{boundary input index: [(inner node id, input slot)]}, in the order the
+    browser picks the widget an input stands for (the input's own linkIds)."""
+    found: dict[int, list[tuple[Any, Any, int]]] = {}
+    for ln in sg.get("links") or []:
+        if isinstance(ln, dict):
+            lid, oid, oslot, tid, tslot = (
+                ln.get(k) for k in ("id", "origin_id", "origin_slot", "target_id", "target_slot")
+            )
+        elif isinstance(ln, list | tuple) and len(ln) >= 5:
+            lid, oid, oslot, tid, tslot = ln[:5]
+        else:
+            continue
+        if oid == BOUNDARY_INPUT and isinstance(oslot, int) and isinstance(tslot, int):
+            found.setdefault(oslot, []).append((lid, tid, tslot))
+    for k, bslot in enumerate(sg.get("inputs") or []):
+        rank = {lid: i for i, lid in enumerate(bslot.get("linkIds") or [])}
+        found.get(k, []).sort(key=lambda t: rank.get(t[0], len(rank)))
+    return {k: [(tid, tslot) for _, tid, tslot in targets] for k, targets in found.items()}
+
+
+def _holder(
+    node: dict[str, Any] | None, name: str, defs: dict[str, dict[str, Any]], depth: int
+) -> tuple[dict[str, Any] | None, str]:
+    """The node that holds widget ``name`` of ``node``: itself, or a node further in
+    when ``node`` is an instance. (None, name) when nothing holds it."""
+    if node is None or node.get("type") not in defs:
+        return node, name
+    nested = host_widgets(defs[node["type"]], defs, node.get("properties"), depth + 1)
+    hit = next((h for h in nested if h is not None and name in (h.name, h.node_widget)), None)
+    return (hit.node, hit.node_widget) if hit else (None, name)
+
+
+def host_widgets(
+    sg: dict[str, Any],
+    defs: dict[str, dict[str, Any]],
+    properties: Any = None,
+    depth: int = 0,
+) -> list[HostWidget | None]:
+    """What each widgets_values position of an instance of ``sg`` sets. None marks a
+    position that sets nothing any more (its inner node is gone)."""
+    if depth > MAX_DEPTH:
+        return []
+    inner = {str(n["id"]): n for n in sg.get("nodes") or [] if isinstance(n, dict) and "id" in n}
+    layout: list[HostWidget | None] = []
+    if proxies := (properties or {}).get("proxyWidgets") if isinstance(properties, dict) else None:
+        for pair in proxies if isinstance(proxies, list) else []:
+            hit = None
+            if isinstance(pair, list | tuple) and len(pair) >= 2:
+                node, widget = _holder(inner.get(str(pair[0])), str(pair[1]), defs, depth)
+                if node is not None and str(pair[0]).isdigit():
+                    hit = HostWidget(str(pair[1]), int(pair[0]), str(pair[1]), node, widget)
+            layout.append(hit)
+        return layout
+    targets = input_targets(sg)
+    for k, bslot in enumerate(sg.get("inputs") or []):
+        for inner_id, slot in targets.get(k, []):
+            raw = inner.get(str(inner_id))
+            slots = (raw or {}).get("inputs") or []
+            if raw is None or slot >= len(slots):
+                continue
+            if raw.get("type") in defs:
+                name = str(slots[slot].get("name"))
+                node, widget = _holder(raw, name, defs, depth)
+                if node is None:
+                    continue
+            elif slots[slot].get("widget"):
+                name = widget = str(slots[slot]["widget"].get("name") or slots[slot].get("name"))
+                node = raw
+            else:
+                continue
+            layout.append(HostWidget(str(bslot.get("name")), int(inner_id), name, node, widget))
+            break
+    return layout
+
+
+def _set_inner(node: Any, wanted: dict[str, Any], object_info: dict[str, Any]) -> None:
+    """Put instance values into an inner node's own widgets."""
+    # instance context, same as model.set_widget: without it a custom
+    # JS-widget input is invisible and the rebuild below drops its value
+    sockets = {slot.name for slot in node.inputs}
+    pending = dict(wanted)
+    if isinstance(node.widgets_values, list):
+        # write in place where a value only changes itself: a rebuild drops what the
+        # schema doesn't name (CustomCombo's options) and adds what the file lacks
+        specs = w.widget_specs(node.type, object_info, node.widgets_values, sockets)
+        slots = w.widget_slot_names(node.type, object_info, node.widgets_values, sockets)
+        # a copy: the list is the definition's own, shared by every instance
+        node.widgets_values = list(node.widgets_values)
+        for i, name in enumerate(slots[: len(node.widgets_values)]):
+            if name in pending and not w.is_dynamic_combo(specs.get(name)):
+                node.widgets_values[i] = pending.pop(name)
+    while pending:
+        named = w.widgets_to_named(node.type, node.widgets_values, object_info, sockets)
+        keys = {
+            name: key for name in pending
+            if (key := name if name in named else next((k for k in named if k.endswith("__" + name)), None))
+        }
+        if not keys:
+            return
+        for name, key in keys.items():
+            named[key] = pending.pop(name)
+        # a dynamic combo's new option brings its own widgets, so go round again
+        # for the values that had no widget yet
+        node.widgets_values = w.named_to_widgets(node.type, named, object_info, sockets)
 
 
 def has_subgraph_instances(wf: Workflow) -> bool:
@@ -71,6 +193,7 @@ def flatten(
     flat = Workflow.from_ui(wf.to_ui())
     provenance: dict[int, dict[str, Any]] = {}
     diagnostics: list[dict[str, Any]] = []
+    passed: dict[int, dict[str, Any]] = {}  # nested instance -> values from outside
     depth = 0
     while True:
         instances = [
@@ -83,7 +206,7 @@ def flatten(
             raise ValueError(f"subgraphs nested deeper than {MAX_DEPTH} levels")
         for inst in instances:
             _expand(
-                flat, inst.id, defs[inst.type], object_info, provenance, diagnostics, defs
+                flat, inst.id, defs[inst.type], object_info, provenance, diagnostics, defs, passed
             )
         depth += 1
     return flat, provenance, diagnostics
@@ -97,6 +220,7 @@ def _expand(
     provenance: dict[int, dict[str, Any]],
     diagnostics: list[dict[str, Any]],
     defs: dict[str, dict[str, Any]],
+    passed: dict[int, dict[str, Any]],
 ) -> None:
     inst = flat.nodes[inst_id]
     name = sg.get("name") or sg.get("id")
@@ -115,29 +239,32 @@ def _expand(
         isinstance(n, dict) and n.get("type") in defs for n in sg["nodes"]
     )
 
-    # widget promotion: instance values override inner widgets positionally
-    proxies = inst.properties.get("proxyWidgets") or []
-    values = inst.widgets_values if isinstance(inst.widgets_values, list) else []
-    for pair, value in zip(proxies, values, strict=False):
-        try:
-            inner_id, widget_name = int(pair[0]), str(pair[1])
-        except (TypeError, ValueError, IndexError):
+    # the instance's own values, plus what an outer instance passes down to it
+    layout = host_widgets(sg, defs, inst.properties)
+    own = inst.widgets_values if isinstance(inst.widgets_values, list) else []
+    given = passed.pop(inst.id, {})
+    targets = input_targets(sg)
+    index = {str(b.get("name")): k for k, b in enumerate(sg.get("inputs") or [])}
+    wanted: dict[int, dict[str, Any]] = {}
+    for pos, host in enumerate(layout):
+        if host is None:
             continue
+        outer = next((n for n in (host.name, host.node_widget) if n in given), None)
+        value = given[outer] if outer is not None else own[pos] if pos < len(own) else None
+        if value is None:  # no value here (a null is a hole): the inner node's own one holds
+            continue
+        wanted.setdefault(host.inner_id, {})[host.widget] = value
+        if inst.properties.get("proxyWidgets"):
+            continue
+        for inner_id, at in targets.get(index.get(host.name, -1), []):  # one input can feed several
+            node = inner.nodes.get(inner_id)
+            if node is not None and at < len(node.inputs):
+                key = node.inputs[at].widget_name or node.inputs[at].name
+                wanted.setdefault(inner_id, {})[key] = value
+    for inner_id, values in wanted.items():
         node = inner.nodes.get(inner_id)
-        if node is None or node.type not in object_info:
-            continue
-        # instance context, same as model.set_widget: without it a custom
-        # JS-widget input is invisible and the rebuild below drops its value
-        sockets = {slot.name for slot in node.inputs}
-        named = w.widgets_to_named(node.type, node.widgets_values, object_info, sockets)
-        key = widget_name if widget_name in named else next(
-            (k for k in named if k.endswith("__" + widget_name)), None
-        )
-        if key is not None:
-            named[key] = value
-            node.widgets_values = w.named_to_widgets(
-                node.type, named, object_info, sockets
-            )
+        if node is not None and node.type in object_info:
+            _set_inner(node, values, object_info)
 
     # what feeds each boundary input, from the instance's external wiring
     # (instance sockets are a named subset of the def's inputs)
@@ -151,6 +278,7 @@ def _expand(
 
     # move inner nodes into flat under fresh ids, link refs rebuilt below
     id_map: dict[int, int] = {}
+    feeds: dict[int, list[int | None]] = {}  # the link each input itself names
     for node in list(inner.nodes.values()):
         new_id = flat._next_node_id
         flat._next_node_id += 1
@@ -167,7 +295,10 @@ def _expand(
             "depth": depth,
             "editable": editable,
         }
+        if node.type in defs and node.id in wanted:
+            passed[new_id] = wanted[node.id]
         node.id = new_id
+        feeds[new_id] = [slot.link for slot in node.inputs]
         for slot in node.inputs:
             slot.link = None
         for out in node.outputs:
@@ -206,8 +337,16 @@ def _expand(
         if origin_slot < len(origin.outputs):
             origin.outputs[origin_slot].links.append(lid)
 
+    def stale(ln: Link) -> bool:
+        """A leftover: the input it points at names another link. The browser goes by
+        the input, and an old link here can be any value (a step count as the seed)."""
+        named = feeds.get(id_map.get(ln.target_id, -1), [])
+        return ln.target_slot < len(named) and named[ln.target_slot] not in (None, ln.id)
+
     boundary_out: dict[int, tuple[int, int]] = {}
     for ln in inner.links.values():
+        if stale(ln):
+            continue
         if ln.origin_id == BOUNDARY_INPUT:
             feed = ext_feed.get(ln.origin_slot)
             if feed is not None and ln.target_id == BOUNDARY_OUTPUT:
