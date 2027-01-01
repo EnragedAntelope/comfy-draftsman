@@ -57,10 +57,10 @@ def test_node_summary_exposes_widget_and_input_counts(object_info):
 @respx.mock
 async def test_run_and_wait_timeout_returns_prompt_id(config, monkeypatch):
     client = ComfyClient(config)
-    respx.post(f"{BASE}/prompt").mock(
+    respx.post(f"{BASE}/api/prompt").mock(
         return_value=httpx.Response(200, json={"prompt_id": "p-1"})
     )
-    respx.get(f"{BASE}/history/p-1").mock(return_value=httpx.Response(200, json={}))
+    respx.get(f"{BASE}/api/history/p-1").mock(return_value=httpx.Response(200, json={}))
 
     class _FakeWS:
         async def __aenter__(self):

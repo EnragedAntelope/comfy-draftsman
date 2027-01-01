@@ -22,8 +22,9 @@ import ntpath
 import posixpath
 import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
@@ -453,9 +454,28 @@ _SUBMITTED_CAP = 200
 
 
 def _record_submission(prompt_id: str, workflow_id: str) -> None:
-    if len(_State.submitted) >= _SUBMITTED_CAP:
+    if prompt_id not in _State.submitted and len(_State.submitted) >= _SUBMITTED_CAP:
         _State.submitted.pop(next(iter(_State.submitted)))
     _State.submitted[prompt_id] = workflow_id
+
+
+def _on_queued(workflow_id: str) -> Callable[[str], None]:
+    """Records a run as ours before the request goes out. Recording it from the
+    result instead left every run in progress, and every one the caller gave up on,
+    looking like somebody else's job in manage_queue."""
+    return partial(_record_submission, workflow_id=workflow_id)
+
+
+_BLOCKED_CAP = 10
+
+
+def _note_blocked(result: dict[str, Any]) -> None:
+    if blocked := result.get("blocked_nodes"):
+        result["blocked_nodes"] = blocked[:_BLOCKED_CAP]
+        result["blocked_note"] = (
+            "these nodes and the ones after them were skipped: a node before them blocked its "
+            "branch on purpose (message says why). The rest of the graph ran"
+        )
 
 
 def _workflow_tag(prompt_id: str) -> dict[str, str]:
@@ -3233,6 +3253,7 @@ async def _freeze_stage(
     timeout: float,
     extra_data: dict[str, Any] | None,
     front: bool,
+    on_queued: Callable[[str], None] | None = None,
 ) -> str:
     """sweep freeze=<node id>: run only that node's upstream once with a
     PreviewImage on its IMAGE output, then rewire every prepared cell to a
@@ -3255,7 +3276,9 @@ async def _freeze_stage(
         todo += [str(v[0]) for v in base[nid]["inputs"].values() if isinstance(v, list) and len(v) == 2]
     probe = {nid: base[nid] for nid in keep}
     probe["freeze_preview"] = {"class_type": "PreviewImage", "inputs": {"images": [key, slot]}}
-    res = await _client().run_and_wait(probe, timeout=timeout, extra_data=extra_data, front=front)
+    res = await _client().run_and_wait(
+        probe, timeout=timeout, extra_data=extra_data, front=front, on_queued=on_queued
+    )
     images = [o for o in res.get("outputs") or [] if o.get("node_id") == "freeze_preview" and o.get("filename")]
     if res["status"] == "timeout":
         # ComfyUI runs front-queued jobs newest first, so later front jobs can starve this one
@@ -3590,7 +3613,10 @@ async def _run_sweep(
     if freeze is not None:
         # render the frozen stage once, then feed every cell a LoadImage of it
         try:
-            frozen = await _freeze_stage(wf, freeze, object_info, prepared, timeout_seconds, _extra_data(wf), bool(front))
+            frozen = await _freeze_stage(
+                wf, freeze, object_info, prepared, timeout_seconds, _extra_data(wf), bool(front),
+                on_queued=_on_queued(workflow_id),
+            )
         except (ValueError, ComfyValidationError, ComfyConnectionError, httpx.HTTPError) as e:
             return {"status": "invalid", "error": f"freeze: {str(e)[:300]}"}
     runs: list[dict[str, Any]] = []
@@ -3641,7 +3667,8 @@ async def _run_sweep(
                 pass  # timing context only; never block the run on it
             try:
                 res = await _client().run_and_wait(
-                    run_api, timeout=timeout_seconds, extra_data=_extra_data(cell), front=bool(front)
+                    run_api, timeout=timeout_seconds, extra_data=_extra_data(cell), front=bool(front),
+                    on_queued=_on_queued(workflow_id),
                 )
             except ComfyValidationError as e:
                 entry.update(status="rejected", error=str(e)[:200])
@@ -3653,9 +3680,9 @@ async def _run_sweep(
                 row.append((None, f"{name_line}{seed_line}{sep}error"))
                 halt = "ComfyUI stopped answering during an earlier run"
                 continue
-            if res.get("prompt_id"):
-                _record_submission(res["prompt_id"], workflow_id)
             entry.update(status=res["status"], elapsed_s=res.get("elapsed_s"), prompt_id=res.get("prompt_id"))
+            if res.get("blocked_nodes"):
+                entry["blocked_nodes"] = res["blocked_nodes"][:_BLOCKED_CAP]
             if res.get("sampling_s") is not None:
                 entry["sampling_s"] = res["sampling_s"]
                 ran_ids = set(res.get("ran_nodes") or []) or _api_executed(run_api, object_info)
@@ -4045,14 +4072,14 @@ async def run_workflow(
     extra_data = _extra_data(wf)
     if not wait:
         tracker = _tracker()
-        tracker.ensure_running()
+        await tracker.ready()
         try:
             queued = await _client().queue_prompt(
-                api, extra_data=extra_data, client_id=tracker.client_id, front=bool(front)
+                api, extra_data=extra_data, client_id=tracker.client_id, front=bool(front),
+                on_queued=_on_queued(workflow_id),
             )
         except ComfyValidationError as e:
             return {"status": "rejected", "error": str(e), "node_errors": e.node_errors}
-        _record_submission(queued["prompt_id"], workflow_id)
         response: dict[str, Any] = {
             "status": "queued", "prompt_id": queued["prompt_id"], **warn
         }
@@ -4062,12 +4089,13 @@ async def run_workflow(
         return response
     try:
         result = await _client().run_and_wait(
-            api, timeout=timeout_seconds, extra_data=extra_data, front=bool(front)
+            api, timeout=timeout_seconds, extra_data=extra_data, front=bool(front),
+            on_queued=_on_queued(workflow_id),
         )
     except ComfyValidationError as e:
         return {"status": "rejected", "error": str(e), "node_errors": e.node_errors}
-    _record_submission(result["prompt_id"], workflow_id)
     result.update(warn)
+    _note_blocked(result)
     if result.get("sampling_s") is not None:
         ran_ids = set(result.get("ran_nodes") or []) or _api_executed(api, object_info)
         if multi := _multi_pass_samplers(api, ran_ids):
@@ -4337,6 +4365,9 @@ async def get_run_status(prompt_id: str, full_output: str = "") -> dict[str, Any
         # here would break them for no benefit
         if (elapsed := ComfyClient._elapsed_s(history)) is not None:
             result["elapsed_s"] = elapsed
+        if _State.tracker and (blocked := _State.tracker.snapshot(prompt_id).get("blocked_nodes")):
+            result["blocked_nodes"] = blocked  # /history doesn't keep these
+            _note_blocked(result)
         if data := ComfyClient._collect_data_outputs(
             history, node_id=full_output or None, budget=50_000 if full_output else None
         ):
@@ -4458,7 +4489,7 @@ async def _confirm_destroys_others(
     except Exception:
         return None
     if action == "interrupt":
-        affected = running
+        affected = [pid for pid in running if not prompt_ids or pid in prompt_ids]
     elif action == "clear":
         affected = pending
     else:
@@ -4529,9 +4560,11 @@ async def manage_queue(
             return {"error": "nothing to interrupt: " + (
                 "those prompts are not running - use delete for pending ones" if prompt_ids
                 else "no prompt is running")}
-        for pid in targets:
-            await client.interrupt(pid)
-        return {"done": "interrupt sent to the running prompt", "prompt_ids": targets}
+        finished = [pid for pid in targets if await client.interrupt(pid) is False]
+        stopped = [pid for pid in targets if pid not in finished]
+        if not stopped:
+            return {"error": "nothing to interrupt: it finished first", "prompt_ids": finished}
+        return {"done": "interrupt sent to the running prompt", "prompt_ids": stopped}
     if action == "clear":
         await client.clear_queue()
         return {"done": "pending queue cleared"}

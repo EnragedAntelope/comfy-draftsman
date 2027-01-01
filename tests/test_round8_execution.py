@@ -162,7 +162,7 @@ class StubTracker:
     client_id = "tracker-client"
     connected = False
 
-    def ensure_running(self):
+    async def ready(self):
         pass
 
     def snapshot(self, prompt_id):
@@ -179,13 +179,15 @@ class RunClient:
     async def get_object_info(self, refresh: bool = False):
         return {}
 
-    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False):
+    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False, on_queued=None):
         self.queued_with = client_id
         self.queued_extra_data = extra_data
         self.queued_front = front
+        if on_queued:
+            on_queued("p123")
         return {"prompt_id": "p123"}
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         self.run_extra_data = extra_data
         return {
             "status": "success",
@@ -555,7 +557,7 @@ def http_client(config):
 
 @respx.mock
 async def test_client_upload_image_multipart(http_client):
-    route = respx.post(f"{BASE}/upload/image").mock(
+    route = respx.post(f"{BASE}/api/upload/image").mock(
         return_value=httpx.Response(200, json={"name": "pic.png", "subfolder": "", "type": "input"})
     )
     result = await http_client.upload_image(b"bytes", "pic.png", overwrite=True)
@@ -567,7 +569,7 @@ async def test_client_upload_image_multipart(http_client):
 
 @respx.mock
 async def test_client_upload_mask_sends_original_ref(http_client):
-    route = respx.post(f"{BASE}/upload/mask").mock(
+    route = respx.post(f"{BASE}/api/upload/mask").mock(
         return_value=httpx.Response(200, json={"name": "m.png", "subfolder": "", "type": "input"})
     )
     await http_client.upload_mask(b"bytes", "m.png", {"filename": "src.png"})
@@ -576,8 +578,8 @@ async def test_client_upload_mask_sends_original_ref(http_client):
 
 @respx.mock
 async def test_client_queue_maintenance_endpoints(http_client):
-    clear = respx.post(f"{BASE}/queue").mock(return_value=httpx.Response(200))
-    free = respx.post(f"{BASE}/free").mock(return_value=httpx.Response(200))
+    clear = respx.post(f"{BASE}/api/queue").mock(return_value=httpx.Response(200))
+    free = respx.post(f"{BASE}/api/free").mock(return_value=httpx.Response(200))
     await http_client.clear_queue()
     await http_client.delete_queue_items(["a"])
     await http_client.free(unload_models=True)

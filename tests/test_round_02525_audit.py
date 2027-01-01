@@ -198,7 +198,9 @@ async def test_interrupt_names_the_prompt_it_stops(wired):  # noqa: F811
 
 @respx.mock
 async def test_interrupt_sends_the_prompt_id():
-    route = respx.post(f"{BASE}/interrupt").mock(return_value=httpx.Response(200))
+    """ComfyUI before 0.26.0: no job cancel route."""
+    respx.post(f"{BASE}/api/jobs/p1/cancel").mock(return_value=httpx.Response(405))
+    route = respx.post(f"{BASE}/api/interrupt").mock(return_value=httpx.Response(200))
     await ComfyClient(Config(comfyui_url=BASE)).interrupt("p1")
     assert json.loads(route.calls[0].request.content) == {"prompt_id": "p1"}
 

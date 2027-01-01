@@ -39,7 +39,7 @@ def _png_bytes(width: int, height: int) -> bytes:
 class StubTracker:
     client_id = "tracker-client"
 
-    def ensure_running(self):
+    async def ready(self):
         pass
 
     def snapshot(self, prompt_id):
@@ -59,10 +59,10 @@ class PartialRunClient:
     async def get_queue(self):
         return {"queue_running": [], "queue_pending": []}
 
-    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False):
+    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False, on_queued=None):
         return {"prompt_id": "p1", "node_errors": self._node_errors}
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         # run_and_wait threads the queue-time node_errors through onto the result
         return {"status": "success", "prompt_id": "p1", "outputs": [], "node_errors": self._node_errors}
 
@@ -103,7 +103,7 @@ async def test_run_workflow_wait_false_surfaces_node_errors(wired_partial):
 @respx.mock
 async def test_queue_prompt_returns_node_errors_on_200(monkeypatch):
     # ComfyUI returns 200 (not 400) with node_errors when it partially accepts
-    respx.post(f"{BASE}/prompt").mock(
+    respx.post(f"{BASE}/api/prompt").mock(
         return_value=httpx.Response(200, json={"prompt_id": "p1", "node_errors": {"7": {}}})
     )
     client = ComfyClient(Config(comfyui_url=BASE))

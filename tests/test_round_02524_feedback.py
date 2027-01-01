@@ -23,7 +23,7 @@ class _TimedClient(SweepClient):
     async def get_object_info(self, refresh=False):
         return SAMP_OI
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         res = await super().run_and_wait(api, timeout, extra_data, front)
         res.update(sampling_s=10.0, ran_nodes=["1"])
         return res

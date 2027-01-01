@@ -194,7 +194,7 @@ def test_sweep_labels_plain_and_linked_filename_prefixes():
 
 
 class _TextClient(SweepClient):
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         res = await super().run_and_wait(api, timeout, extra_data, front)
         n = len(self.apis)
         res.update(ran_nodes=["1"], data_outputs={"1": {"text": "x" * 2000 if n == 1 else "same"}},
