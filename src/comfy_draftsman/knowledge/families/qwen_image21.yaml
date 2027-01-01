@@ -9,10 +9,14 @@ detect:
   - qwenimage2.1
   - qwen-image2.1
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: qwen_image}, file_widgets: {clip_name: [qwen3vl_8b, "*qwen3*vl*8b*", "!joyimage"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [qwen_image_2.1_vae]}}
 components:
   text_encoders:
   - qwen3vl_8b int8_convrot/bf16 (CLIPLoader, type=qwen_image)
   vae: qwen_image_2.1_vae_bf16.safetensors
+latent_node: EmptyLatentImage
 sampling:
   cfg:
     min: 1

@@ -6,6 +6,9 @@ display_name: Mage-Flow
 detect:
   checkpoint_patterns: ["mage_flow*", "*/mage_flow*", "mage-flow*", "*/mage-flow*"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: mage}, file_widgets: {clip_name: [qwen3vl_4b, "*qwen3*vl*4b*"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [mage_flow_vae]}}
 components:
   text_encoders: ["qwen3vl_4b_bf16 (CLIPLoader, type=mage)"]
   vae: "mage_flow_vae_bf16.safetensors"

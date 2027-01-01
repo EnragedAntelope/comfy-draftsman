@@ -5,6 +5,11 @@ display_name: HiDream I1 / E1
 detect:
   checkpoint_patterns: ["hidream"]
 loader: unet_clip_vae
+loader_nodes:
+  clip:
+    class: QuadrupleCLIPLoader
+    file_widgets: {clip_name1: [clip_l_hidream], clip_name2: [clip_g_hidream], clip_name3: [t5xxl], clip_name4: [llama_3.1_8b]}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["QuadrupleCLIPLoader: clip_l_hidream, clip_g_hidream, t5xxl_fp8_e4m3fn_scaled, llama_3.1_8b_instruct_fp8_scaled"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

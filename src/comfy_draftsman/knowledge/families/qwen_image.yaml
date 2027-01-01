@@ -3,9 +3,13 @@ display_name: Qwen-Image
 detect:
   checkpoint_patterns: ["qwen_image", "qwen-image", "qwenimage"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: qwen_image}, file_widgets: {clip_name: [qwen_2.5_vl_7b]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: {layered: [qwen_image_layered_vae], "": [qwen_image_vae]}}}
 components:
   text_encoders: ["qwen_2.5_vl_7b fp8 (CLIPLoader, type=qwen_image)"]
   vae: "qwen_image_vae.safetensors"
+latent_node: EmptySD3LatentImage
 sampling:
   cfg: {min: 2.0, max: 5.0, default: 2.5}
   steps: {min: 20, max: 50, default: 30}

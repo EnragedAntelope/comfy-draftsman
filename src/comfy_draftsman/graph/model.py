@@ -1292,9 +1292,12 @@ class Workflow:
 
         from .subgraph import host_widgets
 
+        def settings() -> dict[str, list[str]]:
+            return {d: [h.name for h in host_widgets(sg, defs) if h] for d, sg in defs.items()}
+
         ui = wf.to_ui()
         definition = defs[def_id]
-        before = [h.name for h in host_widgets(definition, defs) if h]
+        before = settings()
         definition["nodes"] = ui["nodes"]
         definition["links"] = _definition_links(ui["links"], definition.get("links") or [])
         # preserve existing name, inputs, outputs — but not their references to removed links
@@ -1302,20 +1305,21 @@ class Workflow:
         for slot in [*(definition.get("inputs") or []), *(definition.get("outputs") or [])]:
             if isinstance(slot.get("linkIds"), list):
                 slot["linkIds"] = [lid for lid in slot["linkIds"] if lid in present]
-        after = [h.name for h in host_widgets(definition, defs) if h]
-        if before == after:
-            return
         # an exposed setting lost its inner widget: an instance's values are one per
-        # setting that still has one, so drop that value or the later ones shift
-        nested = [raw for sg in defs.values() for raw in sg.get("nodes") or [] if raw.get("type") == def_id]
-        for inst in [*(n for n in self.nodes.values() if n.type == def_id), *nested]:
+        # setting that still has one, so drop that value or the later ones shift. A
+        # definition that shows the same setting further out loses it as well
+        after = settings()
+        changed = {d for d in defs if before[d] != after[d]}
+        nested = [raw for sg in defs.values() for raw in sg.get("nodes") or [] if raw.get("type") in changed]
+        for inst in [*(n for n in self.nodes.values() if n.type in changed), *nested]:
             is_raw = isinstance(inst, dict)
+            kind = inst["type"] if is_raw else inst.type
             properties = inst.get("properties") if is_raw else inst.properties
             values = inst.get("widgets_values") if is_raw else inst.widgets_values
-            if (properties or {}).get("proxyWidgets") or not isinstance(values, list) or len(values) != len(before):
+            if (properties or {}).get("proxyWidgets") or not isinstance(values, list) or len(values) != len(before[kind]):
                 continue
-            held = dict(zip(before, values, strict=True))
-            kept = [held.get(name) for name in after]
+            held = dict(zip(before[kind], values, strict=True))
+            kept = [held.get(name) for name in after[kind]]
             if is_raw:
                 inst["widgets_values"] = kept
                 inst.pop("widgets_values_named", None)

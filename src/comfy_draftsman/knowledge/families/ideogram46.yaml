@@ -7,6 +7,9 @@ display_name: Ideogram 4.6
 detect:
   checkpoint_patterns: ["ideogram_4.6", "ideogram4.6", "ideogram-4.6", "ideogram46"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: ideogram4}, file_widgets: {clip_name: [qwen3vl_8b, "*qwen3*vl*8b*", "!joyimage"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [flux2-vae, full_encoder_small_decoder]}}
 components:
   text_encoders: ["qwen3vl_8b_int8_convrot (CLIPLoader, type=ideogram4); bf16 also loads"]
   vae: "flux2-vae.safetensors"

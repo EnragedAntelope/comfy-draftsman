@@ -6,6 +6,9 @@ display_name: MiniMax H3 Image
 detect:
   checkpoint_patterns: ["minimax_h3_image", "minimax-h3-image"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: minimax}, file_widgets: {clip_name: [qwen3vl_32b_minimax_h3]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [minimax_h3_image_vae]}}
 components:
   text_encoders: ["qwen3vl_32b_minimax_h3 (int8_convrot or nvfp4_awq; CLIPLoader, type=minimax) - the same encoder as H3 video"]
   vae: "minimax_h3_image_vae_fp16.safetensors (image VAE, NOT the H3 video/audio VAEs)"

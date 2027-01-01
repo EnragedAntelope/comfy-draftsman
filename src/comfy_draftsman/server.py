@@ -4846,6 +4846,8 @@ async def get_model_guidance(family: str = "", model_filename: str = "") -> dict
     # ride along on EVERY guidance call while being useful only when the verdict
     # is bad. fit_verdict folds what matters into `fit`; the rest is dropped.
     guidance.pop("hardware", None)
+    if guidance.get("components"):  # the same files in words; loader_nodes is for port_workflow
+        guidance.pop("loader_nodes", None)
     # research provenance is a changelog, not guidance: newest entry only (the
     # full history stays in the learned YAML)
     history = guidance.get("learned_sources")

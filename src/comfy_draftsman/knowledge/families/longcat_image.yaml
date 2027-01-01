@@ -4,6 +4,9 @@ display_name: LongCat Image
 detect:
   checkpoint_patterns: ["longcat_image", "longcat-image"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: longcat_image}, file_widgets: {clip_name: [qwen_2.5_vl_7b]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["qwen_2.5_vl_7b_fp8_scaled (CLIPLoader, type=longcat_image)"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

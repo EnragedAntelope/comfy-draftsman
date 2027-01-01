@@ -5,6 +5,9 @@ display_name: Bernini-R
 detect:
   checkpoint_patterns: ["bernini"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: wan}, file_widgets: {clip_name: [umt5_xxl]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [wan_2.1_vae, wan2_1_vae]}}
 components:
   text_encoders: ["umt5_xxl_fp8_e4m3fn_scaled (CLIPLoader, type=wan)"]
   vae: "Wan2_1_VAE_bf16 (the Wan 2.1 VAE)"

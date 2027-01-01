@@ -4,6 +4,9 @@ display_name: Boogu Image
 detect:
   checkpoint_patterns: ["boogu"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: boogu}, file_widgets: {clip_name: [qwen3vl_8b, "*qwen3*vl*8b*", "!joyimage"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["qwen3vl_8b_fp8_scaled (CLIPLoader, type=boogu)"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

@@ -4,6 +4,12 @@ display_name: NewBie Image
 detect:
   checkpoint_patterns: ["newbie-image", "newbie_image", "newbieimage"]
 loader: unet_clip_vae
+loader_nodes:
+  clip:
+    class: DualCLIPLoader
+    widgets: {type: newbie}
+    file_widgets: {clip_name1: [gemma_3_4b_it], clip_name2: [jina_clip_v2]}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["DualCLIPLoader: gemma_3_4b_it_bf16 + jina_clip_v2_bf16, type=newbie"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

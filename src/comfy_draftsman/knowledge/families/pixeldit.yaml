@@ -4,6 +4,9 @@ display_name: PixelDiT
 detect:
   checkpoint_patterns: ["pixeldit"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: pixeldit}, file_widgets: {clip_name: [gemma_2_2b]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [pixel_space]}}
 components:
   text_encoders: ["gemma_2_2b_it_elm_bf16 (CLIPLoader, type=pixeldit)"]
   vae: "pixel_space (the VAELoader built-in option, not a file)"

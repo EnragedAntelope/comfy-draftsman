@@ -23,7 +23,8 @@ src/comfy_draftsman/
 │   ├── annotate.py    # organize_workflow: titles, groups, notes, knob highlights
 │   ├── layout.py      # staged auto-layout, overlap resolve and nudge
 │   ├── lorabase.py    # which model file each LoRA lands on; training-base variant check
-│   └── port.py        # cross-family model ports
+│   ├── port.py        # cross-family model ports
+│   └── port_loaders.py # ... their loaders: which to swap, for what, which file
 ├── comfy/
 │   ├── client.py      # httpx client for ComfyUI REST endpoints
 │   ├── catalog.py     # object_info search/summaries; safetensors metadata digest
@@ -228,16 +229,43 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 different places:
 
 1. **Nodes** are swapped in each graph: the top level and every definition in use
-   (`_Level`). Links keep their ids and only change origin, so a loader that feeds the
-   subgraph's own output stays connected. An exposed `ckpt_name` is handed to the new model
-   loader with a new label, unless it also names another kind of loader's file.
+   (`Level`). Links keep their ids and only change origin, so a loader that feeds the
+   subgraph's own output stays connected. An exposed file setting is handed to the new
+   loader with a new label, unless it also feeds a node that stays. One with no successor
+   (the second text encoder) is removed from the definition and from every node showing it.
 2. **Settings** are decided on the flattened graph and written where the value that runs is
    held (`subgraph.holder`): the node, the subgraph node that exposes it (also a nested
    one), or the definition. Muted and bypassed subgraphs are opened too.
 
+Which loaders to swap (`port_loaders.plan`) is decided on the flattened graph by what their
+output reaches: a model that gets to a sampler, a text encoder whose conditioning meets that
+model, a VAE that decodes its latent. The rest stays, as does a model that is the target family
+already. A model with a name no family claims is kept too if its text encoder is the target's.
+
+What they become comes from the family's `loader_nodes`:
+
+```yaml
+loader: unet_clip_vae            # or checkpoint: everything below comes from one file
+loader_nodes:                    # the model loader is UNETLoader unless `model` says else
+  clip: {class: CLIPLoader, widgets: {type: wan}, file_widgets: {clip_name: [umt5_xxl]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: {5b: [wan2.2_vae], "": [wan_2.1_vae]}}}
+```
+
+- File patterns are best first. A whole file name matches only that file, `*` is a wildcard,
+  `!part` rules a file out, anything else is part of the path. Where the file depends on the
+  model, they are keyed by a part of the model's file name (`""` is any).
+- Model files are told apart by the family their name belongs to (`knowledge.family_detector`),
+  not by these patterns: "flux" is in "flux2". Among several, one for the same job wins
+  (edit for edit, high noise for high noise), then the plainest name.
+- The picked model file decides the variant, and that the sampler settings.
+- Leave `loader_nodes` out for a family that needs more than these three files. Under
+  `loader: checkpoint` a role listed there is one the checkpoint lacks. Both are flagged.
+- `tests/test_round_02528_port_loaders.py` holds what each family's official template loads,
+  offers all those files at once, and expects each family to pick its own.
+
 What a port can't do it puts in `flags`: a setting wired from another node (a link wins over
-the widget, so setting that would do nothing), a separate loader that keeps its file, and a
-checkpoint whose model never reaches a sampler (SAM3, pose), which is left alone.
+the widget, so setting that would do nothing), a file that is not installed or has several
+candidates, and what was made for the old model (LoRA, ControlNet).
 
 ## Talking to ComfyUI
 

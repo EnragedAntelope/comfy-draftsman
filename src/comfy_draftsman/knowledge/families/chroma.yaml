@@ -3,6 +3,9 @@ display_name: Chroma
 detect:
   checkpoint_patterns: ["chroma"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: chroma}, file_widgets: {clip_name: [t5xxl]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["t5xxl fp8/fp16 (CLIPLoader, type=chroma)"]
   vae: "ae.safetensors (FLUX VAE)"
@@ -22,6 +25,12 @@ sources:
 # requirement. If a Chroma release turns out NOT to need this, remove it -
 # a wrong constraint here is worse than no constraint.
 multiple_of: 16
+latent_node: EmptySD3LatentImage
+variants:
+  radiance:  # works in pixels, without a VAE
+    patterns: [radiance]
+    latent_node: EmptyChromaRadianceLatentImage
+    loader_nodes: {vae: {file_widgets: {vae_name: [pixel_space]}}}
 sampling:
   cfg: {min: 3.0, max: 5.0, default: 4.0}
   steps: {min: 26, max: 40, default: 30}

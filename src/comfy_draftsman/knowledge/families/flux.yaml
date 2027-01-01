@@ -4,14 +4,13 @@ detect:
   checkpoint_patterns: ["flux", "krea"]
 loader: unet_clip_vae
 components:
-  text_encoders: ["clip_l.safetensors", "t5xxl_fp16.safetensors (or fp8_e4m3fn for low VRAM)"]
+  text_encoders: ["clip_l.safetensors", "t5xxl_fp16.safetensors (or fp8_e4m3fn for low VRAM) - both in one DualCLIPLoader, type=flux"]
   vae: "ae.safetensors"
 loader_nodes:
   model:
     class: UNETLoader
     file_widget: unet_name
     file_patterns: ["flux", "krea"]
-    widgets: {weight_dtype: default}
     output: MODEL
   clip:
     class: DualCLIPLoader
@@ -23,7 +22,7 @@ loader_nodes:
   vae:
     class: VAELoader
     file_widget: vae_name
-    file_patterns: ["ae.safetensors", "flux"]
+    file_patterns: ["ae.safetensors", "ae.sft", "flux1"]
     output: VAE
 latent_node: EmptySD3LatentImage
 # Confirmed 16 two ways (round 23): EmptySD3LatentImage's own width/height

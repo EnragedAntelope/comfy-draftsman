@@ -6,6 +6,9 @@ display_name: FLUX.2
 detect:
   checkpoint_patterns: ["flux2", "flux-2", "flux_2", "flux.2"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: flux2}, file_widgets: {clip_name: {4b: [qwen_3_4b], 9b: [qwen_3_8b], klein: [], "": [mistral_3_small_flux2]}}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [flux2-vae, full_encoder_small_decoder]}}
 components:
   text_encoders: ["Dev: mistral_3_small_flux2 (bf16/fp8/fp4_mixed); Klein 4B: qwen_3_4b; Klein 9B: qwen_3_8b - all CLIPLoader type=flux2"]
   vae: "flux2-vae.safetensors (templates sometimes use full_encoder_small_decoder for a faster decode)"

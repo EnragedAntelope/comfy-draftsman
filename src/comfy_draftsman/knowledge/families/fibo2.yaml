@@ -6,6 +6,9 @@ display_name: FIBO 2.0
 detect:
   checkpoint_patterns: ["fibo2", "fibo_2", "fibo-2"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: fibo2}, file_widgets: {clip_name: [qwen3vl_4b, "*qwen3*vl*4b*"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [flux2-vae, full_encoder_small_decoder]}}
 components:
   text_encoders: ["qwen3vl_4b_bf16 (CLIPLoader, type=fibo2)"]
   vae: "flux2-vae.safetensors"

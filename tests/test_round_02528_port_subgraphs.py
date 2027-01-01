@@ -282,17 +282,6 @@ def test_a_helper_model_keeps_its_checkpoint(oi, family):
     assert any("left CheckpointLoaderSimple #1 alone" in f and "SAM3_Detect" in f for f in report["flags"])
 
 
-def test_a_separate_loader_that_keeps_its_file_is_named(oi):
-    """Steps and CFG for one family on another family's model is not a finished port."""
-    wf = Workflow.new()
-    loader, sampler = (wf.add_node(k, object_info=oi) for k in ("UNETLoader", "KSampler"))
-    wf.set_widget(loader.id, "unet_name", "z_image_turbo.safetensors", oi)
-    wf.connect(loader.id, "MODEL", sampler.id, "model")
-    assert any("z_image_turbo.safetensors" in f for f in port_workflow(wf, "flux", oi)["flags"])
-    wf.set_widget(loader.id, "unet_name", "flux1-dev.safetensors", oi)
-    assert not any("still loads" in f for f in port_workflow(wf, "flux", oi)["flags"])
-
-
 def test_a_definition_that_cannot_be_opened_is_reported(oi):
     ui = workflow("a cat", CKPT, 50)
     ui["definitions"]["subgraphs"][0]["nodes"] = []

@@ -14,6 +14,14 @@
 - Step progress for nodes written against ComfyUI's V3 API.
 - `set_widget` and `replace_in_widget` work on the settings a subgraph node holds, by
   name, label or `index`, and `inspect_workflow` names them.
+- `port_workflow` swaps a model, text encoder and VAE that are loaded separately: for the
+  new family's files, or for one checkpoint and back. Before, it only replaced a
+  checkpoint. A detector's model, a prompt writer's language model, the sound VAE and a
+  helper pipeline of its own stay as they are.
+- Loader details for 26 more model families, from Comfy-Org's official templates.
+  Ideogram 4 (two models) and MiniMax H3 (a picture and a sound VAE) need more than a
+  model, a text encoder and a VAE, and LTX's text encoder differs per release: there the
+  port names the loaders to set by hand.
 
 ### Changed
 
@@ -26,8 +34,12 @@
 - A validation finding about a value the subgraph node holds names the `set_widget` call
   that fixes it, instead of the definition.
 - `port_workflow` flags what it can't port instead of skipping it or reporting a change
-  that does nothing: a setting wired from another node, and a separate model loader that
-  keeps its file.
+  that does nothing: a setting wired from another node, a loader it does not know, LoRAs
+  and ControlNets made for the old model, and two models that became the same one.
+- `port_workflow` uses the settings of the file it picked (8 steps and CFG 1 for Z-Image
+  Turbo, not the base model's 30 and 4) and names it as `variant`. A model that is the
+  target family already is kept.
+- `get_model_guidance` leaves out `loader_nodes` where `components` says the same.
 
 ### Fixed
 
@@ -42,6 +54,12 @@
 - `port_workflow` ports what is inside subgraphs, nested ones included. It changed
   nothing there and did not say so. An exposed checkpoint setting becomes the new model's.
 - `port_workflow` leaves the checkpoint of a helper model (SAM3, pose) alone.
+- `port_workflow` picked wrong files: for FLUX.1 a FLUX.2 model, and any VAE whose name
+  ends in "ae.safetensors", such as KolorsVAE. Files are now told apart by the family
+  their name belongs to, and an edit model is replaced by an edit model where there is one.
+- ACE-Step 1.5 sound models were taken for Stable Diffusion 1.5.
+- A setting that a subgraph loses is dropped from every subgraph node that showed it,
+  nested ones included. The values after it used to move onto the wrong settings.
 - A seed inside a subgraph that its node does not expose, or holds no value for, advances
   between runs as in the browser. It never changed, so repeated runs gave the same image.
 - A subgraph setting saved as null is replaced with the value that runs, on import

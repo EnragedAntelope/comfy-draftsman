@@ -5,6 +5,12 @@ display_name: HunyuanVideo
 detect:
   checkpoint_patterns: ["hunyuan_video", "hunyuanvideo", "hunyuan-video"]
 loader: unet_clip_vae
+loader_nodes:
+  clip:
+    class: DualCLIPLoader
+    widgets: {type: hunyuan_video}
+    file_widgets: {clip_name1: [clip_l], clip_name2: [llava_llama3]}
+  vae: {class: VAELoader, file_widgets: {vae_name: [hunyuan_video_vae]}}
 components:
   text_encoders: ["v1: DualCLIPLoader clip_l + llava_llama3_fp8_scaled, type=hunyuan_video"]
   vae: "v1: hunyuan_video_vae_bf16"
@@ -20,6 +26,11 @@ variants:
     components:
       text_encoders: ["DualCLIPLoader qwen_2.5_vl_7b_fp8_scaled + byt5_small_glyphxl_fp16, type=hunyuan_video_15"]
       vae: "hunyuanvideo15_vae_fp16"
+    loader_nodes:
+      clip:
+        widgets: {type: hunyuan_video_15}
+        file_widgets: {clip_name1: [qwen_2.5_vl_7b], clip_name2: [byt5_small_glyphxl]}
+      vae: {file_widgets: {vae_name: [hunyuanvideo15_vae]}}
     latent_node: EmptyHunyuanVideo15Latent
     sampling:
       cfg: {default: 6}
