@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import widgets as w
-from .model import MODE_NORMAL, Link, Workflow
+from .model import MODE_NORMAL, PRIMITIVE_TYPE, Link, Workflow
 
 BOUNDARY_INPUT = -10
 BOUNDARY_OUTPUT = -20
@@ -91,17 +91,29 @@ def host_widgets(
     position that sets nothing any more (its inner node is gone)."""
     if depth > MAX_DEPTH:
         return []
+    inputs = _input_widgets(sg, defs, depth)
+    proxies = properties.get("proxyWidgets") if isinstance(properties, dict) else None
+    if not proxies:
+        return list(inputs)
     inner = {str(n["id"]): n for n in sg.get("nodes") or [] if isinstance(n, dict) and "id" in n}
     layout: list[HostWidget | None] = []
-    if proxies := (properties or {}).get("proxyWidgets") if isinstance(properties, dict) else None:
-        for pair in proxies if isinstance(proxies, list) else []:
-            hit = None
-            if isinstance(pair, list | tuple) and len(pair) >= 2:
-                node, widget = _holder(inner.get(str(pair[0])), str(pair[1]), defs, depth)
-                if node is not None and str(pair[0]).isdigit():
-                    hit = HostWidget(str(pair[1]), int(pair[0]), str(pair[1]), node, widget)
-            layout.append(hit)
-        return layout
+    for pair in proxies if isinstance(proxies, list) else []:
+        hit = None
+        if isinstance(pair, list | tuple) and len(pair) >= 2:
+            owner, name = str(pair[0]), str(pair[1])
+            if owner == "-1":  # the boundary input of that name, not a node
+                hit = next((h for h in inputs if h.name == name), None)
+            elif owner.isdigit():
+                node, widget = _holder(inner.get(owner), name, defs, depth)
+                hit = HostWidget(name, int(owner), name, node, widget) if node is not None else None
+        layout.append(hit)
+    return layout
+
+
+def _input_widgets(sg: dict[str, Any], defs: dict[str, dict[str, Any]], depth: int) -> list[HostWidget]:
+    """The boundary inputs that stand for an inner widget, in definition input order."""
+    inner = {str(n["id"]): n for n in sg.get("nodes") or [] if isinstance(n, dict) and "id" in n}
+    layout: list[HostWidget] = []
     targets = input_targets(sg)
     for k, bslot in enumerate(sg.get("inputs") or []):
         for inner_id, slot in targets.get(k, []):
@@ -122,6 +134,37 @@ def host_widgets(
             layout.append(HostWidget(str(bslot.get("name")), int(inner_id), name, node, widget))
             break
     return layout
+
+
+def take_quarantined(
+    sg: dict[str, Any], defs: dict[str, dict[str, Any]], properties: dict[str, Any], values: Any, named: bool
+) -> tuple[dict[str, Any], Any]:
+    """(properties, widgets_values) with the values the editor set aside put in place.
+    Converting an old file, the editor notes entries it can't convert in
+    ``proxyWidgetErrorQuarantine``, and a ``hostValue`` there wins over widgets_values
+    at every load until it saves the node again. Left in, it would undo an edit. A file
+    with named values (``named``) holds them already."""
+    entries = properties.get("proxyWidgetErrorQuarantine")
+    if not isinstance(entries, list):
+        return properties, values
+    layout = host_widgets(sg, defs, properties)
+    at = {h.name: pos for pos, h in reversed(list(enumerate(layout))) if h is not None}
+    held: dict[str, Any] = {}
+    kept: list[Any] = []
+    for entry in entries:
+        origin = entry.get("originalEntry") if isinstance(entry, dict) else None
+        if isinstance(origin, list) and len(origin) >= 2 and str(origin[0]) == "-1" and (
+            origin[1] in at and entry.get("hostValue") is not None
+        ):
+            held.setdefault(origin[1], entry["hostValue"])
+            entry = {k: v for k, v in entry.items() if k != "hostValue"}
+        kept.append(entry)
+    if held and not named:
+        values = list(values) if isinstance(values, list) else []
+        values += [None] * (max(at[name] for name in held) + 1 - len(values))
+        for name, value in held.items():
+            values[at[name]] = value
+    return {**properties, "proxyWidgetErrorQuarantine": kept}, values
 
 
 def _set_inner(node: Any, wanted: dict[str, Any], object_info: dict[str, Any]) -> None:
@@ -246,6 +289,17 @@ def _expand(
     targets = input_targets(sg)
     index = {str(b.get("name")): k for k, b in enumerate(sg.get("inputs") or [])}
     wanted: dict[int, dict[str, Any]] = {}
+
+    def key_of(target: tuple[Any, int]) -> tuple[Any, str | None]:
+        node = inner.nodes.get(target[0])
+        slot = node.inputs[target[1]] if node is not None and target[1] < len(node.inputs) else None
+        return target[0], (slot.widget_name or slot.name) if slot is not None else None
+
+    def put(k: int, value: Any) -> None:
+        for inner_id, key in map(key_of, targets.get(k, [])):  # one input can feed several
+            if key is not None:
+                wanted.setdefault(inner_id, {})[key] = value
+
     for pos, host in enumerate(layout):
         if host is None:
             continue
@@ -254,17 +308,19 @@ def _expand(
         if value is None:  # no value here (a null is a hole): the inner node's own one holds
             continue
         wanted.setdefault(host.inner_id, {})[host.widget] = value
-        if inst.properties.get("proxyWidgets"):
-            continue
-        for inner_id, at in targets.get(index.get(host.name, -1), []):  # one input can feed several
-            node = inner.nodes.get(inner_id)
-            if node is not None and at < len(node.inputs):
-                key = node.inputs[at].widget_name or node.inputs[at].name
-                wanted.setdefault(inner_id, {})[key] = value
+        if inst.properties.get("proxyWidgets"):  # names a widget: the input wired to it, if any
+            feeds_it = next((k for k, t in targets.items() if (host.inner_id, host.widget) in map(key_of, t)), -1)
+        else:
+            feeds_it = index.get(host.name, -1)
+        put(feeds_it, value)
+    for name_in, value in given.items():
+        put(index.get(name_in, -1), value)
     for inner_id, values in wanted.items():
         node = inner.nodes.get(inner_id)
         if node is not None and node.type in object_info:
             _set_inner(node, values, object_info)
+        elif node is not None and node.type == PRIMITIVE_TYPE and "value" in values:
+            node.widgets_values = [values["value"], *(node.widgets_values or [])[1:]]
 
     # what feeds each boundary input, from the instance's external wiring
     # (instance sockets are a named subset of the def's inputs)

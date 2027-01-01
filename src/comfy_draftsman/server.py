@@ -2091,6 +2091,10 @@ _KEY_TYPES: dict[str, tuple[Callable[[Any], bool], str]] = {
 }
 
 
+# null puts the editor's default back
+_NULL_RESETS = {("set_title", "title"), ("set_color", "color")}
+
+
 def _instance_widget(wf: Workflow, node: Any, op: dict[str, Any]) -> tuple[int, HostWidget] | None:
     """Where a set_widget/replace_in_widget on a subgraph instance lands: (position,
     what it sets); None for an ordinary node. An instance holds a value for some of the
@@ -2429,6 +2433,8 @@ def _check_op(index: int, op: dict[str, Any]) -> str:
         problems.append(f"unexpected key {key!r}{hint}")
     for key in sorted(op.keys() & allowed & _KEY_TYPES.keys()):
         check, wanted = _KEY_TYPES[key]
+        if op[key] is None and (kind.removesuffix("_in_definition"), key) in _NULL_RESETS:
+            continue
         if not check(op[key]):
             problems.append(f"'{key}' must be {wanted}, got {_clip(repr(op[key]))}")
     if problems:

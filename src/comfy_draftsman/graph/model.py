@@ -343,6 +343,25 @@ class Workflow:
     def new(cls) -> Workflow:
         return cls()
 
+    def _take_quarantined(self, named: set[Any]) -> None:
+        """Put values the editor set aside on subgraph instances where they are read."""
+        from .subgraph import take_quarantined
+
+        defs = self.subgraph_defs()
+        for node in self.nodes.values() if defs else ():
+            if node.type in defs:
+                node.properties, node.widgets_values = take_quarantined(
+                    defs[node.type], defs, node.properties, node.widgets_values, node.id in named
+                )
+        for raw in (raw for sg in defs.values() for raw in sg.get("nodes") or []):
+            if isinstance(raw, dict) and raw.get("type") in defs and isinstance(raw.get("properties"), dict):
+                raw["properties"], values = take_quarantined(
+                    defs[raw["type"]], defs, raw["properties"], raw.get("widgets_values"),
+                    isinstance(raw.get("widgets_values_named"), dict),
+                )
+                if values is not None:
+                    raw["widgets_values"] = values
+
     @classmethod
     def from_ui(cls, data: dict[str, Any]) -> Workflow:
         wf = cls()
@@ -409,6 +428,9 @@ class Workflow:
                     )
                 )
             wf.nodes[node.id] = node
+        wf._take_quarantined({
+            int(raw["id"]) for raw in data.get("nodes", []) if isinstance(raw.get("widgets_values_named"), dict)
+        })
         for raw_link in data.get("links", []) or []:
             if not raw_link:
                 continue  # old litegraph files hold null for a deleted link

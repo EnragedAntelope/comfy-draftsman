@@ -151,6 +151,69 @@ def test_old_and_new_files_describe_the_same_widgets():
     assert old[:2] == new and old[2] is None  # a removed inner node keeps its position
 
 
+@pytest.mark.parametrize("proxies, values, seed, steps", [
+    ([["-1", "steps"], ["3", "seed"]], [9, 777], 777, 9),  # -1 names the input, not a node
+    ([["3", "steps"]], [9], 42, 9),
+    ([["99", "gone"], ["-1", "steps"], ["3", "control_after_generate"]], [1, 9, "fixed"], 42, 9),
+])
+def test_old_files_list_what_each_value_sets(oi, proxies, values, seed, steps):
+    ks = _sampler(_wf(_instance(values=values, properties={"proxyWidgets": proxies})), oi)
+    assert (ks["seed"], ks["steps"]) == (seed, steps)
+
+
+def test_an_old_value_reaches_every_widget_its_input_feeds(oi):
+    sg = _definition()
+    second = copy.deepcopy(sg["nodes"][0]) | {"id": 4}
+    second["inputs"] = [dict(i, link=33 if i["name"] == "steps" else None) for i in second["inputs"]]
+    sg["nodes"].append(second)
+    sg["links"].append(_link(33, -10, 2, 4, 5))
+    wf = _wf(_instance(values=(9,), properties={"proxyWidgets": [["3", "steps"]]}), definitions=[sg])
+    assert [_sampler(wf, oi, n)["steps"] for n in (0, 1)] == [9, 9]
+
+
+def test_an_old_value_on_an_inner_primitive_is_used(oi):
+    sg = _definition()
+    sg["nodes"].append({"id": 8, "type": "PrimitiveNode", "widgets_values": [20, "fixed"], "inputs": [],
+                        "outputs": [{"name": "INT", "type": "INT", "links": [34]}]})
+    sg["nodes"][0]["inputs"][5]["link"] = 34
+    sg["links"] = [ln for ln in sg["links"] if ln["id"] != 32] + [_link(34, 8, 0, 3, 5)]
+    wf = _wf(_instance(values=(9,), properties={"proxyWidgets": [["8", "value"]]}), definitions=[sg])
+    assert _sampler(wf, oi)["steps"] == 9
+
+
+def _set_aside(**extra):
+    """What the editor leaves on an instance after converting an old file."""
+    return {"proxyWidgetErrorQuarantine": [
+        {"originalEntry": ["-1", "steps"], "reason": "missingSourceNode", "hostValue": 11, "attemptedAtVersion": 1},
+        {"originalEntry": ["3", "control_after_generate"], "reason": "missingSubgraphInput", "attemptedAtVersion": 1},
+    ], **extra}
+
+
+def test_a_value_the_editor_set_aside_wins_once_and_never_undoes_an_edit(oi):
+    """video_ltx2_i2v_lora: the editor restores hostValue over widgets_values at every
+    load, so an edited prompt opened with the old text."""
+    wf = _wf(_instance(properties=_set_aside()))
+    assert _sampler(wf, oi)["steps"] == 11
+    _edit(wf, oi, {"op": "set_widget", "node_id": 1, "input": "steps", "value": 12})
+    saved = wf.to_ui()["nodes"][0]
+    assert "hostValue" not in json.dumps(saved["properties"]) and len(saved["properties"]["proxyWidgetErrorQuarantine"]) == 2
+    assert _sampler(Workflow.from_ui(wf.to_ui()), oi)["steps"] == 12
+
+
+def test_named_values_already_hold_what_was_set_aside(oi):
+    wf = _wf(_instance(properties=_set_aside(), widgets_values_named={"seed": 777, "steps": 9}))
+    assert _sampler(wf, oi)["steps"] == 9
+    assert "hostValue" not in json.dumps(wf.to_ui()["nodes"][0]["properties"])
+
+
+def test_values_set_aside_on_a_nested_instance_are_used(oi):
+    nested = _definition() | {"id": INNER, "name": "Deep"}
+    inner = _instance(7, (), type=INNER, properties=_set_aside())
+    wrap = {"id": OUTER, "name": "Wrap", "inputs": [], "outputs": [], "nodes": [inner], "links": []}
+    ks = _sampler(_wf(_instance(values=()), definitions=[wrap, nested]), oi)
+    assert (ks["seed"], ks["steps"]) == (42, 11)
+
+
 def test_a_definition_that_contains_itself_does_not_hang():
     sg = _definition()
     sg["nodes"][0] = _instance(3, (), inputs=[_widget("seed", "INT", 31)])

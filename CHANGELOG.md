@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.25.28 - audit against ComfyUI 0.50.0
+
+### Added
+
+- `blocked_nodes` in `run_workflow`, `get_run_status` and sweep results: nodes skipped
+  because one before them blocked its branch on purpose, with its message.
+- `search_nodes` reads the search words nodes declare ("ckpt" finds
+  CheckpointLoaderSimple) and marks them `matched_alias`. Deprecated nodes are marked and
+  come last, here and in `get_node_info`.
+- `get_instance_info` adds a `version_note` when ComfyUI is older than 0.3.50, the oldest
+  version draftsman is tested with. Nothing is blocked.
+- Step progress for nodes written against ComfyUI's V3 API.
+- `set_widget` and `replace_in_widget` work on the settings a subgraph node holds, by
+  name, label or `index`, and `inspect_workflow` names them.
+
+### Changed
+
+- Every call to ComfyUI goes out under `/api`. 0.50.0 deprecates the routes without it.
+- One job is stopped through ComfyUI's Jobs API where it exists (0.26.0), otherwise as
+  before. `manage_queue(action="interrupt")` says when the job had already finished, and
+  asks only about the jobs it was told to stop.
+- `set_widget_in_definition` refuses a value that every instance of the subgraph
+  overrides, and names the edit that works; `force` writes it anyway.
+
+### Fixed
+
+- A subgraph node saved by a current ComfyUI (0.29.0 or later) runs with the values set
+  on it. Draftsman read only the older file form and ran the values stored inside the
+  subgraph, so prompts, seeds and steps could differ from the browser's. Seeds on the
+  node now advance between runs too.
+- Two older forms of subgraph values are read as well: entries that name an input of the
+  subgraph instead of a node, and values the editor set aside while converting an old file
+  (`proxyWidgetErrorQuarantine`). The editor put the latter back at every load, which would
+  have undone an edit made here.
+- A missing model is reported when nothing of its kind is installed. An empty list passed
+  validation, and ComfyUI then refused the run.
+- A run is known to be draftsman's from the moment it is sent. Until it finished, or if
+  the caller gave up on it, `manage_queue` listed it as somebody else's.
+- A node that blocks its own branch on purpose no longer ends the run as an error.
+- An edit with a null, a list or a number where an id, a title or widgets belong is
+  reported by operation. 65 such cases raised a Python error.
+- Values of a node that gained a parameter in the middle of its list are matched by name
+  on import even when no value differs, on subgraph nodes as well.
+- A leftover link into a subgraph's inner node no longer replaces the value of an input
+  that is wired elsewhere.
+- Node definitions are read again after ComfyUI restarts (0.47.0 or later).
+- The first background run of a session no longer loses its early progress events.
+- After an edit inside a subgraph, `changed` no longer lists an unrelated node that has
+  the same id outside it.
+- Sweep frame sheets older than 30 days are removed like the other sheets.
+
 ## 0.25.27 - sweep and saver feedback
 
 ### Added

@@ -91,6 +91,15 @@ async def test_a_null_optional_key_counts_as_not_given(wid):
     assert len(result["applied"]) == 2
 
 
+async def test_null_resets_a_title_or_a_color(wid):
+    await server.edit_workflow(wid, [{"op": "set_title", "node_id": 1, "title": "Mine"},
+                                     {"op": "set_color", "node_id": 1, "color": "#222"}])
+    result = await server.edit_workflow(wid, [{"op": "set_title", "node_id": 1, "title": None},
+                                              {"op": "set_color", "node_id": 1, "color": None}])
+    node = server._wf(wid).nodes[1]
+    assert len(result["applied"]) == 2 and (node.title, node.color) == (None, None)
+
+
 async def test_an_edit_inside_a_definition_does_not_list_an_unrelated_node(wid):
     """`changed` named the top-level node that happened to share the inner node's id."""
     wf = server._wf(wid)
