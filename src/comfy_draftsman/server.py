@@ -22,8 +22,9 @@ import ntpath
 import posixpath
 import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any, ClassVar, Literal
 from urllib.parse import quote
@@ -50,7 +51,7 @@ from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
-from .graph.subgraph import flatten
+from .graph.subgraph import HostWidget, fill_holes, flatten, held_at, host_widgets, input_targets
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
@@ -453,9 +454,28 @@ _SUBMITTED_CAP = 200
 
 
 def _record_submission(prompt_id: str, workflow_id: str) -> None:
-    if len(_State.submitted) >= _SUBMITTED_CAP:
+    if prompt_id not in _State.submitted and len(_State.submitted) >= _SUBMITTED_CAP:
         _State.submitted.pop(next(iter(_State.submitted)))
     _State.submitted[prompt_id] = workflow_id
+
+
+def _on_queued(workflow_id: str) -> Callable[[str], None]:
+    """Records a run as ours before the request goes out. Recording it from the
+    result instead left every run in progress, and every one the caller gave up on,
+    looking like somebody else's job in manage_queue."""
+    return partial(_record_submission, workflow_id=workflow_id)
+
+
+_BLOCKED_CAP = 10
+
+
+def _note_blocked(result: dict[str, Any]) -> None:
+    if blocked := result.get("blocked_nodes"):
+        result["blocked_nodes"] = blocked[:_BLOCKED_CAP]
+        result["blocked_note"] = (
+            "these nodes and the ones after them were skipped: a node before them blocked its "
+            "branch on purpose (message says why). The rest of the graph ran"
+        )
 
 
 def _workflow_tag(prompt_id: str) -> dict[str, str]:
@@ -782,7 +802,8 @@ async def get_instance_info() -> dict[str, Any]:
     ]
     return {
         "url": _config().display_url,
-        "comfyui_version": stats.get("system", {}).get("comfyui_version"),
+        "comfyui_version": (version := stats.get("system", {}).get("comfyui_version")),
+        **_version_note(version),
         "os": stats.get("system", {}).get("os"),
         "devices": devices,
         "queue_running": len(queue.get("queue_running", [])),
@@ -791,6 +812,20 @@ async def get_instance_info() -> dict[str, Any]:
         "relocation": _mount_status(),
         "knowledge_families": knowledge.list_families(_config().learned_dir),
     }
+
+
+# The oldest ComfyUI the integration tests were run against. Newer features are tried
+# and fall back on the answer, so this gates nothing: it only names a likely cause.
+_OLDEST_TESTED = (0, 3, 50)
+
+
+def _version_note(version: Any) -> dict[str, str]:
+    found = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    if not found or tuple(map(int, found.groups())) >= _OLDEST_TESTED:
+        return {}
+    oldest = ".".join(map(str, _OLDEST_TESTED))
+    return {"version_note": f"older than ComfyUI {oldest}, the oldest version draftsman is tested with: "
+                            "if something misbehaves, suggest updating ComfyUI first"}
 
 
 def _output_dir(system: dict[str, Any]) -> str | None:
@@ -1232,11 +1267,29 @@ def _resolve_subfolder_files(wf: Workflow, object_info: dict[str, Any]) -> list[
                 moved.append(f"{where}.{name}: {values[i]} -> {new}")
                 values[i] = new
 
+    defs = wf.subgraph_defs()
+
+    def fix_instance(where: str, kind: str, values: Any, properties: Any) -> None:
+        for i, host in enumerate(host_widgets(defs[kind], defs, properties)):
+            if host is None or not isinstance(values, list) or i >= len(values):
+                continue
+            new = listed_spelling(
+                str(host.node.get("type")), host.node_widget, values[i], object_info,
+                host.node.get("widgets_values"), _raw_sockets(host.node),
+            )
+            if new != values[i]:
+                moved.append(f"{where}.{host.name}: {values[i]} -> {new}")
+                values[i] = new
+
     for n in wf.nodes.values():
+        if n.type in defs:
+            fix_instance(f"#{n.id}", n.type, n.widgets_values, n.properties)
         fix(f"#{n.id}", n.type, n.widgets_values, n.properties, {s.name for s in n.inputs})
-    for sg in wf.subgraph_defs().values():
+    for sg in defs.values():
         for raw in sg.get("nodes") or []:
             before = len(moved)
+            if raw.get("type") in defs:
+                fix_instance(f"{sg.get('name')} #{raw.get('id')}", raw["type"], raw.get("widgets_values"), raw.get("properties"))
             fix(f"{sg.get('name')} #{raw.get('id')}", str(raw.get("type")), raw.get("widgets_values"), raw.get("properties"), _raw_sockets(raw))
             if len(moved) > before:
                 raw.pop("widgets_values_named", None)  # the browser may prefer it: now stale
@@ -1253,25 +1306,37 @@ def _settle_named_values(
     realigned: list[str] = []
     conflicts: list[str] = []
     places = [("", raw) for raw in data.get("nodes") or []]
-    for sg in wf.subgraph_defs().values():
+    defs = wf.subgraph_defs()
+    for sg in defs.values():
         places += [(f"{sg.get('name')} ", raw) for raw in sg.get("nodes") or []]
     for where, raw in places:
         if not isinstance(raw, dict):
             continue
         saved, values = raw.get("widgets_values_named"), raw.get("widgets_values")
         kind = str(raw.get("type"))
-        if not isinstance(saved, dict) or not isinstance(values, list) or kind not in object_info:
+        if not isinstance(saved, dict) or not isinstance(values, list) or (kind not in object_info and kind not in defs):
             continue
-        names = _raw_names(raw, object_info)
+        rebuilt: list[Any] | None = None
+        if kind in defs:  # a subgraph instance: its names are the definition's inputs
+            names: list[str] | None = [
+                h.name if h else "" for h in host_widgets(defs[kind], defs, raw.get("properties"))
+            ]
+            kind = f"subgraph {defs[kind].get('name')!r}"
+            if names and names != list(saved) and list(saved.values()) == values and set(names) <= set(saved):
+                rebuilt = [saved[n] for n in names]
+        else:
+            names = _raw_names(raw, object_info)
+            # a position whose name the file never saved is a parameter added since,
+            # so it and everything after it reads as its neighbour
+            if (names is None or any(n not in saved or saved[n] != v for n, v in zip(names, values, strict=False))) and (
+                saved_widget_names(raw.get("properties"), values, kind) is None
+            ):
+                rebuilt = realign_by_name(kind, values, saved, object_info, _raw_sockets(raw))
         differs = [
             (n, v) for n, v in zip(names or [], values, strict=False) if n in saved and saved[n] != v
         ]
-        if names is not None and not differs:
-            continue
         label = f"{where}#{raw.get('id')} {kind}"
-        if saved_widget_names(raw.get("properties"), values, kind) is None and (
-            rebuilt := realign_by_name(kind, values, saved, object_info, _raw_sockets(raw))
-        ):
+        if rebuilt is not None and rebuilt != values:
             if where:
                 raw["widgets_values"] = rebuilt
             else:
@@ -1830,6 +1895,7 @@ async def import_workflow(
         object_info = await _object_info_for(
             n.type for n in wf.nodes.values() if n.type not in wf.subgraph_defs())
     realigned, conflicts = _settle_named_values(data, wf, object_info)
+    filled = fill_holes(wf, object_info)
     moved = _resolve_subfolder_files(wf, object_info)
     workflow_id = _session().create(wf, title=title or "imported")
     _persist(workflow_id)
@@ -1849,6 +1915,12 @@ async def import_workflow(
             "either something edited the file outside it, or the node's parameters changed since "
             "the save. Draftsman runs and saves the 'here' value; set_widget any that should be "
             "the browser's"
+        )
+    if filled:
+        summary["empty_values_filled"] = filled[:_FINDINGS_CAP]
+        summary["empty_values_note"] = (
+            "these subgraph settings were saved as null, which the editor shows as empty; draftsman "
+            "runs and saves the subgraph's own value instead. set_widget any that should be empty"
         )
     if moved:
         summary["model_paths_resolved"] = moved[:_FINDINGS_CAP]
@@ -1914,6 +1986,9 @@ async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
         # the names set_widget takes, in widgets order - positions alone invite index writes
         if names := _widget_names(n.type, n.widgets_values, n.properties, {s.name for s in n.inputs}, object_info):
             entry["widget_names"] = names
+        elif n.type in subgraphs and n.widgets_values:
+            layout = host_widgets(subgraphs[n.type], subgraphs, n.properties)
+            entry["widget_names"] = [h.name if h else None for h in layout][: len(n.widgets_values)]
         entry["pos"] = [round(v) for v in n.pos[:2]]
         entry["size"] = [round(v) for v in n.size[:2]]
         if n.flags.get("collapsed"):
@@ -1933,7 +2008,8 @@ async def inspect_workflow(workflow_id: str) -> dict[str, Any]:
         summary["subgraphs"] = [_subgraph_summary(sg, wf, object_info) for sg in subgraphs.values()]
         summary["subgraph_note"] = (
             "subgraph instances run FLATTENED - validate/run/export expand them "
-            "automatically. Edit internals in place with edit_workflow's "
+            "automatically. An instance listing widget_names holds those values itself: "
+            "change them with set_widget on the instance. Edit the rest in place with edit_workflow's "
             "definition-scoped ops (set_widget_in_definition, connect_in_definition, "
             "add_node_to_definition, remove_node_from_definition, "
             "set_title_in_definition, set_mode_in_definition), passing the "
@@ -1984,69 +2060,138 @@ _OP_SPECS: dict[str, tuple[set[str], set[str]]] = {
 }
 
 
-def _inner_owner(sg: dict[str, Any], node: Any, name: str) -> int | None:
-    """Inner node id holding widget ``name`` of a subgraph instance: its
-    proxyWidgets entry, else whatever the same-named boundary input feeds."""
-    for pair in (node.properties or {}).get("proxyWidgets") or []:
-        if isinstance(pair, list | tuple) and len(pair) >= 2 and pair[1] == name and str(pair[0]).isdigit():
-            return int(pair[0])
-    slot = next((k for k, i in enumerate(sg.get("inputs") or []) if i.get("name") == name), None)
-    for ln in sg.get("links") or []:
-        oid, oslot, tid = (
-            (ln.get("origin_id"), ln.get("origin_slot"), ln.get("target_id"))
-            if isinstance(ln, dict) else (ln[1], ln[2], ln[3])
-        )
-        if slot is not None and oid == -10 and oslot == slot and tid is not None:
-            return int(tid)
-    return None
+def _is_number(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
 
 
-def _check_subgraph_write(wf: Workflow, node: Any, op: dict[str, Any]) -> None:
-    """A subgraph instance has no schema of its own: a by-name write can't land
-    on it, and a raw index write only runs when it lines up with a live
-    proxyWidgets entry (flatten ignores the rest). Raise with the op that works."""
-    sg = wf.subgraph_defs().get(node.type)
+def _is_int(v: Any) -> bool:
+    return (_is_number(v) and v == int(v)) or (isinstance(v, str) and v.lstrip("-").isdecimal())
+
+
+def _is_node_id(v: Any) -> bool:
+    return _is_int(v) or (isinstance(v, str) and bool(v))  # a ref from add_node
+
+
+def _is_str(v: Any) -> bool:
+    return isinstance(v, str)
+
+
+# What each op key must hold: checked before any op runs, so a null or a list where
+# an id belongs reads as "operation N: ..." and not as a Python TypeError. `value` is
+# absent on purpose: what it may be depends on the widget, which checks it.
+_KEY_TYPES: dict[str, tuple[Callable[[Any], bool], str]] = {
+    **dict.fromkeys(("node_id", "from_node", "to_node"), (_is_node_id, "a node id or a ref")),
+    "node_ids": (lambda v: isinstance(v, list | tuple) and all(map(_is_node_id, v)), "a list of node ids"),
+    **dict.fromkeys(("group_id", "index"), (_is_int, "an integer")),
+    "mode": (lambda v: _is_int(v) and 0 <= int(v) <= 4, "0 (normal), 2 (mute) or 4 (bypass)"),
+    "from_output": (lambda v: _is_str(v) or _is_int(v), "an output name or slot number"),
+    "widgets": (lambda v: isinstance(v, dict), "an object of {widget name: value}"),
+    **dict.fromkeys(
+        ("class_type", "title", "input", "to_input", "definition_id", "from_workflow", "color", "bgcolor", "ref",
+         "old", "new", "file_path"),
+        (_is_str, "a string"),
+    ),
+    **dict.fromkeys(("width", "height"), (_is_int, "a whole number of pixels")),
+    "pos": (lambda v: isinstance(v, list | tuple) and len(v) == 2 and all(map(_is_number, v)), "[x, y]"),
+    "size": (lambda v: isinstance(v, list | tuple) and len(v) == 2 and all(map(_is_number, v)), "[w, h]"),
+    "bounding": (lambda v: isinstance(v, list | tuple) and len(v) == 4 and all(map(_is_number, v)), "[x, y, w, h]"),
+}
+
+
+# null puts the editor's default back
+_NULL_RESETS = {("set_title", "title"), ("set_color", "color")}
+
+
+def _instance_widget(wf: Workflow, node: Any, op: dict[str, Any]) -> tuple[int, HostWidget] | None:
+    """Where a set_widget/replace_in_widget on a subgraph instance lands: (position,
+    what it sets); None for an ordinary node. An instance holds a value for some of the
+    settings its definition exposes, and that value is what runs. Where it holds none
+    the inner node's own value runs, so the error names the op that changes that one."""
+    defs = wf.subgraph_defs()
+    sg = defs.get(node.type)
     if sg is None:
-        return
-    proxies = (node.properties or {}).get("proxyWidgets") or []
-    pos = op.get("index")
-    if pos is not None and 0 <= int(pos) < len(proxies) and str(proxies[int(pos)][0]).isdigit():
-        return
-    name = op.get("input") or (proxies[int(pos)][1] if pos is not None and 0 <= int(pos) < len(proxies) else None)
-    owner = _inner_owner(sg, node, name) if name else None
+        return None
+    layout = host_widgets(sg, defs, node.properties)
+    values = node.widgets_values if isinstance(node.widgets_values, list) else []
+    name = op.get("input")
+    if "index" in op:
+        pos = int(op["index"])
+        hit = layout[pos] if 0 <= pos < len(layout) else None
+        name = hit.name if hit else None
+    else:
+        found = [i for i, h in enumerate(layout) if h is not None and h.name == name]
+        if not found:  # the editor shows an input's label, not its name
+            labels = {i.get("label"): i.get("name") for i in sg.get("inputs") or [] if i.get("label")}
+            found = [i for i, h in enumerate(layout) if h is not None and h.name == labels.get(name)]
+        if len(found) > 1:
+            raise ValueError(f"#{node.id} has {len(found)} widgets named {name!r}; pass one 'index' of {found} instead")
+        pos = found[0] if found else -1
+        hit = layout[pos] if found else None
+    # an index write may fill a null; by name a hole still means the inner value runs
+    if hit is not None and 0 <= pos < len(values) and ("index" in op or values[pos] is not None):
+        return pos, hit
+    if hit is not None:
+        where = f"node_id={hit.inner_id}, input={hit.widget!r}"
+    else:
+        owner = next(
+            ((inner_id, slot) for k, targets in input_targets(sg).items()
+             if (sg.get("inputs") or [])[k].get("name") == name for inner_id, slot in targets), None
+        ) if name else None
+        where = f"node_id={owner[0]}, input={name!r}" if owner else "the inner node id from inspect_workflow's 'subgraphs'"
+    held = [h.name for h, v in zip(layout, values, strict=False) if h is not None and v is not None]
     raise ValueError(
-        f"#{node.id} is a subgraph instance ({sg.get('name')!r}); its widgets live inside "
+        f"#{node.id} is a subgraph instance ({sg.get('name')!r}) and holds no value for this one; it lives inside "
         f"the definition, so this write would not reach the run. Use set_widget_in_definition "
-        f"with definition_id={sg.get('id')!r}, "
-        + (f"node_id={owner}, input={name!r}" if owner is not None else
-           "the inner node id from inspect_workflow's 'subgraphs'")
+        f"with definition_id={sg.get('id')!r}, {where}"
+        + (f". #{node.id} itself holds {held}" if held else "")
     )
 
 
+def _instance_value(host: HostWidget, node_id: int, op: dict[str, Any], object_info: dict[str, Any]) -> Any:
+    """The op's value as the widget it finally sets takes it, checked against it."""
+    class_type, values = str(host.node.get("type")), host.node.get("widgets_values")
+    sockets = _raw_sockets(host.node)
+    value = listed_spelling(class_type, host.node_widget, op["value"], object_info, values, sockets)
+    if not op.get("force") and (
+        problem := check_widget_value(class_type, host.node_widget, value, object_info, values, sockets)
+    ):
+        raise ValueError(f"#{node_id}.{host.name} sets {class_type} #{host.node.get('id')} inside the subgraph: {problem}")
+    return value
+
+
+def _definition_write_note(wf: Workflow, def_id: str, inner_id: int, widget: str, forced: bool) -> str:
+    """A definition's widget is only a default where an instance holds its own value.
+    Refuse a write that no run would see; note one that only some instances see."""
+    instances = [node.id for node in wf.nodes.values() if node.type == def_id]
+    holding = [at for nid in instances if (at := held_at(wf, f"{nid}:{inner_id}", widget)) is not None]
+    if not holding:
+        return ""
+    nested = any(raw.get("type") == def_id for sg in wf.subgraph_defs().values() for raw in sg.get("nodes") or [])
+    ops = ", ".join(f"node_id={nid} input={name!r}" for nid, name in holding[:4])
+    if len(holding) == len(instances) and not nested and not forced:
+        raise ValueError(
+            f"this would not change the run: the subgraph node holds its own value for #{inner_id}.{widget}, "
+            f"and that one runs, here and in the browser. Use set_widget with {ops} "
+            '("force": true writes the definition\'s default anyway)'
+        )
+    return f" - NOTE: not used by the instances that hold their own value (set_widget {ops})"
+
+
 def _index_write_value(
-    wf: Workflow, node: Any, pos: int, op: dict[str, Any], object_info: dict[str, Any]
+    node: Any, pos: int, op: dict[str, Any], object_info: dict[str, Any]
 ) -> tuple[Any, str | None]:
     """An index write, checked like a by-name write wherever the position maps
-    to a known widget (a subgraph instance's proxy entry maps to its inner node):
-    (value to store, widget name). Unmappable positions pass raw with name None."""
+    to a known widget: (value to store, widget name). Unmappable positions pass raw
+    with name None."""
     value = op["value"]
-    sg = wf.subgraph_defs().get(node.type)
-    if sg is not None:  # _check_subgraph_write let it through, so the proxy entry exists
-        inner_id, name = node.properties["proxyWidgets"][pos][:2]
-        inner = next((n for n in sg.get("nodes") or [] if str(n.get("id")) == str(inner_id)), None)
-        if inner is None:
-            return value, None
-        class_type, values = str(inner.get("type")), inner.get("widgets_values")
-        sockets = _raw_sockets(inner)
-    elif node.type in VIRTUAL_TYPES:
+    if node.type in VIRTUAL_TYPES:
         return value, None
-    else:
-        class_type, values = node.type, node.widgets_values
-        sockets = {slot.name for slot in node.inputs}
-        names = _widget_names(class_type, values, node.properties, sockets, object_info)
-        if not names or pos >= len(names):
-            return value, None
-        name = names[pos]
+    class_type, values = node.type, node.widgets_values
+    sockets = {slot.name for slot in node.inputs}
+    names = _widget_names(class_type, values, node.properties, sockets, object_info)
+    if not names or pos >= len(names):
+        return value, None
+    name = names[pos]
     value = listed_spelling(class_type, name, value, object_info, values, sockets)
     if not op.get("force") and (problem := check_widget_value(class_type, name, value, object_info, values, sockets)):
         hint = "" if "force" in problem else (
@@ -2063,10 +2208,12 @@ def _replace_as_set_widget(
     every set_widget check. ``old`` must match exactly once: a silent
     replace-first on an ambiguous match edits the wrong sentence."""
     node = wf.nodes[int(op["node_id"])]
-    _check_subgraph_write(wf, node, op)
+    held = _instance_widget(wf, node, op)
     where = f"#{node.id}.{op['input']}"
-    if node.type in NOTE_TYPES:
-        named: dict[str, Any] = {"text": (node.widgets_values or [""])[0]}
+    if held is not None:
+        named: dict[str, Any] = {op["input"]: node.widgets_values[held[0]]}
+    elif node.type in NOTE_TYPES:
+        named = {"text": (node.widgets_values or [""])[0]}
     else:
         try:
             named = widgets_to_named(node.type, node.widgets_values, object_info)
@@ -2118,7 +2265,7 @@ def _set_resolution(
     (ModelSamplingFlux, JigsawHiRes) at once. A dimension fed by a PrimitiveNode
     sets the primitive; one fed by anything else is disconnected first. Every
     value is checked before anything changes."""
-    size = {"width": op["width"], "height": op["height"]}
+    size = {"width": int(op["width"]), "height": int(op["height"])}
     nodes = resolution_nodes(wf, object_info)
     if not nodes:
         raise ValueError(
@@ -2230,10 +2377,10 @@ _WIDGET_OP_ALIASES = {"widget": "input"}
 
 
 def _alias_keys(op: Any) -> Any:
-    if not isinstance(op, dict) or op.get("op") not in _OP_SPECS:
+    if not isinstance(op, dict) or not isinstance(op.get("op"), str) or op["op"] not in _OP_SPECS:
         return op
     required, optional = _OP_SPECS[op["op"]]
-    out = dict(op)
+    out = {k: v for k, v in op.items() if v is not None or k not in optional}  # null = not given
     aliases = {**_KEY_ALIASES, **(_WIDGET_OP_ALIASES if "widget" in op["op"] else {})}
     for alias, real in aliases.items():
         if alias in out and real not in out and real in required | optional and alias not in required | optional:
@@ -2258,8 +2405,10 @@ def _value_from_file(index: int, op: dict[str, Any]) -> dict[str, Any]:
 def _check_op(index: int, op: dict[str, Any]) -> str:
     """Validate one op against _OP_SPECS; returns the op kind or raises with
     the exact schema of the failing op."""
+    if not isinstance(op, dict):
+        raise ValueError(f"operation {index}: must be an object with an 'op' key, got {_clip(repr(op))}")
     kind = op.get("op")
-    if kind not in _OP_SPECS:
+    if not isinstance(kind, str) or kind not in _OP_SPECS:
         raise ValueError(
             f"operation {index}: unknown op {kind!r}; valid ops: {sorted(_OP_SPECS)}"
         )
@@ -2273,6 +2422,12 @@ def _check_op(index: int, op: dict[str, Any]) -> str:
         close = difflib.get_close_matches(key, allowed, n=1)
         hint = f" (did you mean {close[0]!r}?)" if close else ""
         problems.append(f"unexpected key {key!r}{hint}")
+    for key in sorted(op.keys() & allowed & _KEY_TYPES.keys()):
+        check, wanted = _KEY_TYPES[key]
+        if op[key] is None and (kind.removesuffix("_in_definition"), key) in _NULL_RESETS:
+            continue
+        if not check(op[key]):
+            problems.append(f"'{key}' must be {wanted}, got {_clip(repr(op[key]))}")
     if problems:
         schema = f"'{kind}' requires {sorted(required)}"
         if optional:
@@ -2343,12 +2498,14 @@ def _apply_ops(
 ) -> None:
     """Apply edit ops in order, appending to ``applied``/``touched`` as it goes so a
     failing op still reports what landed before it. Raises ValueError/KeyError."""
+    if not isinstance(operations, list):
+        raise ValueError(f"operations must be a list of op objects, got {_clip(repr(operations))}")
     operations = [_alias_keys(op) for op in operations]
     # every malformed op in one error, not one per round trip
     problems = []
     for index, op in enumerate(operations):
         try:
-            if "file_path" in op and op.get("op") in ("set_widget", "set_widget_in_definition"):
+            if isinstance(op, dict) and "file_path" in op and op.get("op") in ("set_widget", "set_widget_in_definition"):
                 operations[index] = op = _value_from_file(index, op)
             _check_op(index, op)
         except ValueError as e:
@@ -2483,7 +2640,15 @@ def _apply_ops(
                     f"operation {index} (set_widget): pass exactly one of 'input' (by "
                     "name) or 'index' (raw widgets_values position)"
                 )
-            _check_subgraph_write(wf, node, op)
+            if (held := _instance_widget(wf, node, op)) is not None:
+                pos, host = held
+                node.widgets_values[pos] = value = _instance_value(host, node_id, op, object_info)
+                touched.add(node_id)
+                applied.append(
+                    f"set #{node_id} widgets_values[{pos}] = {_clip(value)!r} ({host.name})" if "index" in op
+                    else f"set #{node_id}.{host.name} = {_clip(value)!r} (on the subgraph node)"
+                )
+                continue
             if "index" in op:
                 # raw positional write for widgets the name mapping can't see
                 # (pack JS widgets, reordered packs): no check, no round-trip
@@ -2498,7 +2663,7 @@ def _apply_ops(
                         f"{node.type} #{node_id}: index {pos} out of range "
                         f"(widgets_values has {len(values)})"
                     )
-                value, name = _index_write_value(wf, node, pos, op, object_info)
+                value, name = _index_write_value(node, pos, op, object_info)
                 values[pos] = value
                 touched.add(node_id)
                 applied.append(
@@ -2569,13 +2734,9 @@ def _apply_ops(
             node_id = int(op["node_id"])
             node = wf.nodes[node_id]
             pos = op["pos"]
-            if not (isinstance(pos, list | tuple) and len(pos) == 2):
-                raise ValueError(f"set_pos: 'pos' must be [x, y]; got {pos!r}")
             node.pos = [float(pos[0]), float(pos[1])]
             if "size" in op:
                 size = op["size"]
-                if not (isinstance(size, list | tuple) and len(size) == 2):
-                    raise ValueError(f"set_pos: 'size' must be [w, h]; got {size!r}")
                 node.size = [float(size[0]), float(size[1])]
                 drawn = [max(node.size[0], title_width(node, object_info)), max(node.size[1], min_height(node, object_info))]
                 raised = drawn != node.size
@@ -2600,10 +2761,7 @@ def _apply_ops(
                 node_ids = [int(nid) for nid in op["node_ids"]]
                 group.bounding = wf.group_bounding_for(node_ids)
             if "bounding" in op:
-                box = op["bounding"]
-                if not (isinstance(box, list | tuple) and len(box) == 4):
-                    raise ValueError(f"set_group: 'bounding' must be [x, y, w, h]; got {box!r}")
-                group.bounding = [float(v) for v in box]
+                group.bounding = [float(v) for v in op["bounding"]]
             applied.append(f"updated group #{group.id} {group.title!r}")
         elif kind == "remove_group":
             group = _find_group(wf, int(op["group_id"]))
@@ -2650,7 +2808,6 @@ def _apply_ops(
             for name, value in widgets.items():
                 inner.set_widget(new_node.id, name, value, object_info)
             wf.update_subgraph(definition_id, inner)
-            touched.add(new_node.id)
             applied.append(
                 f"added {class_type} as #{new_node.id} in definition {definition_id}"
             )
@@ -2745,6 +2902,7 @@ def _apply_ops(
                 )
             inner_wf = wf.subgraph_as_workflow(def_id)
             inner_node = inner_wf.nodes[inner_nid]
+            unused = _definition_write_note(wf, def_id, inner_nid, input_name, bool(op.get("force")))
             if not op.get("force") and inner_node.type not in NOTE_TYPES:
                 problem = check_widget_value(
                     inner_node.type, input_name, value, object_info,
@@ -2758,10 +2916,10 @@ def _apply_ops(
                     )
             inner_wf.set_widget(inner_nid, input_name, value, object_info)
             wf.update_subgraph(def_id, inner_wf)
-            touched.add(inner_nid)
             applied.append(
-                f"set_widget_in_definition: set #{inner_nid}.{input_name} = {_clip(value)!r} in definition {def_id}"
+                f"set_widget_in_definition: set #{inner_nid}.{input_name} = {_clip(value)!r} in definition {def_id}{unused}"
             )
+    fill_holes(wf, object_info)  # a definition edit can expose a setting its instances lack
 
 
 _MODEL_FILE_RE = re.compile(r"\.(safetensors|ckpt|sft|gguf|pt|pth|bin)$", re.IGNORECASE)
@@ -2827,7 +2985,8 @@ async def edit_workflow(
     """
     wf = _wf(workflow_id)
     object_info = await _object_info_for(
-        op.get("class_type") for op in (operations if isinstance(operations, list) else []) if isinstance(op, dict)
+        op["class_type"] for op in (operations if isinstance(operations, list) else [])
+        if isinstance(op, dict) and isinstance(op.get("class_type"), str)
     )
     if _unlisted_files(operations, object_info):
         object_info = await _object_info(refresh=True)  # a file downloaded since the cache was read
@@ -2837,7 +2996,7 @@ async def edit_workflow(
         # dry run on a copy: a bad op anywhere rejects the whole batch, so refs
         # from earlier ops never land half-applied and stale on the retry
         _apply_ops(copy.deepcopy(wf), operations, object_info, applied, touched)
-    except (KeyError, ValueError) as e:
+    except (KeyError, ValueError, NotImplementedError) as e:  # the last: a nested definition
         unknown_id = isinstance(e, KeyError)
         missing_file = None if unknown_id else await _download_hint(_unlisted_files(operations, object_info))
         return {
@@ -3001,9 +3160,10 @@ async def port_workflow(workflow_id: str, target_family: str) -> dict[str, Any]:
     that's diagnose_workflow + resolve_missing_nodes. Returns changes + flags
     for anything that needs your judgment. Families: get_model_guidance /
     get_instance_info."""
-    wf = _wf(workflow_id)
+    wf = copy.deepcopy(_wf(workflow_id))  # a port that fails half way changes nothing
     report = port_engine(wf, target_family, await _object_info(refresh=True), _config().learned_dir)
     report["validate"] = _cap_findings(validate(wf, await _object_info()))
+    _session().replace(workflow_id, wf)
     _persist(workflow_id)
     return report
 
@@ -3145,6 +3305,7 @@ async def _freeze_stage(
     timeout: float,
     extra_data: dict[str, Any] | None,
     front: bool,
+    on_queued: Callable[[str], None] | None = None,
 ) -> str:
     """sweep freeze=<node id>: run only that node's upstream once with a
     PreviewImage on its IMAGE output, then rewire every prepared cell to a
@@ -3167,7 +3328,9 @@ async def _freeze_stage(
         todo += [str(v[0]) for v in base[nid]["inputs"].values() if isinstance(v, list) and len(v) == 2]
     probe = {nid: base[nid] for nid in keep}
     probe["freeze_preview"] = {"class_type": "PreviewImage", "inputs": {"images": [key, slot]}}
-    res = await _client().run_and_wait(probe, timeout=timeout, extra_data=extra_data, front=front)
+    res = await _client().run_and_wait(
+        probe, timeout=timeout, extra_data=extra_data, front=front, on_queued=on_queued
+    )
     images = [o for o in res.get("outputs") or [] if o.get("node_id") == "freeze_preview" and o.get("filename")]
     if res["status"] == "timeout":
         # ComfyUI runs front-queued jobs newest first, so later front jobs can starve this one
@@ -3502,7 +3665,10 @@ async def _run_sweep(
     if freeze is not None:
         # render the frozen stage once, then feed every cell a LoadImage of it
         try:
-            frozen = await _freeze_stage(wf, freeze, object_info, prepared, timeout_seconds, _extra_data(wf), bool(front))
+            frozen = await _freeze_stage(
+                wf, freeze, object_info, prepared, timeout_seconds, _extra_data(wf), bool(front),
+                on_queued=_on_queued(workflow_id),
+            )
         except (ValueError, ComfyValidationError, ComfyConnectionError, httpx.HTTPError) as e:
             return {"status": "invalid", "error": f"freeze: {str(e)[:300]}"}
     runs: list[dict[str, Any]] = []
@@ -3553,7 +3719,8 @@ async def _run_sweep(
                 pass  # timing context only; never block the run on it
             try:
                 res = await _client().run_and_wait(
-                    run_api, timeout=timeout_seconds, extra_data=_extra_data(cell), front=bool(front)
+                    run_api, timeout=timeout_seconds, extra_data=_extra_data(cell), front=bool(front),
+                    on_queued=_on_queued(workflow_id),
                 )
             except ComfyValidationError as e:
                 entry.update(status="rejected", error=str(e)[:200])
@@ -3565,9 +3732,9 @@ async def _run_sweep(
                 row.append((None, f"{name_line}{seed_line}{sep}error"))
                 halt = "ComfyUI stopped answering during an earlier run"
                 continue
-            if res.get("prompt_id"):
-                _record_submission(res["prompt_id"], workflow_id)
             entry.update(status=res["status"], elapsed_s=res.get("elapsed_s"), prompt_id=res.get("prompt_id"))
+            if res.get("blocked_nodes"):
+                entry["blocked_nodes"] = res["blocked_nodes"][:_BLOCKED_CAP]
             if res.get("sampling_s") is not None:
                 entry["sampling_s"] = res["sampling_s"]
                 ran_ids = set(res.get("ran_nodes") or []) or _api_executed(run_api, object_info)
@@ -3957,14 +4124,14 @@ async def run_workflow(
     extra_data = _extra_data(wf)
     if not wait:
         tracker = _tracker()
-        tracker.ensure_running()
+        await tracker.ready()
         try:
             queued = await _client().queue_prompt(
-                api, extra_data=extra_data, client_id=tracker.client_id, front=bool(front)
+                api, extra_data=extra_data, client_id=tracker.client_id, front=bool(front),
+                on_queued=_on_queued(workflow_id),
             )
         except ComfyValidationError as e:
             return {"status": "rejected", "error": str(e), "node_errors": e.node_errors}
-        _record_submission(queued["prompt_id"], workflow_id)
         response: dict[str, Any] = {
             "status": "queued", "prompt_id": queued["prompt_id"], **warn
         }
@@ -3974,12 +4141,13 @@ async def run_workflow(
         return response
     try:
         result = await _client().run_and_wait(
-            api, timeout=timeout_seconds, extra_data=extra_data, front=bool(front)
+            api, timeout=timeout_seconds, extra_data=extra_data, front=bool(front),
+            on_queued=_on_queued(workflow_id),
         )
     except ComfyValidationError as e:
         return {"status": "rejected", "error": str(e), "node_errors": e.node_errors}
-    _record_submission(result["prompt_id"], workflow_id)
     result.update(warn)
+    _note_blocked(result)
     if result.get("sampling_s") is not None:
         ran_ids = set(result.get("ran_nodes") or []) or _api_executed(api, object_info)
         if multi := _multi_pass_samplers(api, ran_ids):
@@ -4249,6 +4417,9 @@ async def get_run_status(prompt_id: str, full_output: str = "") -> dict[str, Any
         # here would break them for no benefit
         if (elapsed := ComfyClient._elapsed_s(history)) is not None:
             result["elapsed_s"] = elapsed
+        if _State.tracker and (blocked := _State.tracker.snapshot(prompt_id).get("blocked_nodes")):
+            result["blocked_nodes"] = blocked  # /history doesn't keep these
+            _note_blocked(result)
         if data := ComfyClient._collect_data_outputs(
             history, node_id=full_output or None, budget=50_000 if full_output else None
         ):
@@ -4370,7 +4541,7 @@ async def _confirm_destroys_others(
     except Exception:
         return None
     if action == "interrupt":
-        affected = running
+        affected = [pid for pid in running if not prompt_ids or pid in prompt_ids]
     elif action == "clear":
         affected = pending
     else:
@@ -4441,9 +4612,11 @@ async def manage_queue(
             return {"error": "nothing to interrupt: " + (
                 "those prompts are not running - use delete for pending ones" if prompt_ids
                 else "no prompt is running")}
-        for pid in targets:
-            await client.interrupt(pid)
-        return {"done": "interrupt sent to the running prompt", "prompt_ids": targets}
+        finished = [pid for pid in targets if await client.interrupt(pid) is False]
+        stopped = [pid for pid in targets if pid not in finished]
+        if not stopped:
+            return {"error": "nothing to interrupt: it finished first", "prompt_ids": finished}
+        return {"done": "interrupt sent to the running prompt", "prompt_ids": stopped}
     if action == "clear":
         await client.clear_queue()
         return {"done": "pending queue cleared"}
@@ -4674,6 +4847,8 @@ async def get_model_guidance(family: str = "", model_filename: str = "") -> dict
     # ride along on EVERY guidance call while being useful only when the verdict
     # is bad. fit_verdict folds what matters into `fit`; the rest is dropped.
     guidance.pop("hardware", None)
+    if guidance.get("components"):  # the same files in words; loader_nodes is for port_workflow
+        guidance.pop("loader_nodes", None)
     # research provenance is a changelog, not guidance: newest entry only (the
     # full history stays in the learned YAML)
     history = guidance.get("learned_sources")

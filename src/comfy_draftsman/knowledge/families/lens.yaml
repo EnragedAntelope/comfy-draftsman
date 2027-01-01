@@ -6,6 +6,9 @@ display_name: Lens
 detect:
   checkpoint_patterns: ["lens_*", "*/lens_*"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: lens}, file_widgets: {clip_name: [gpt_oss_20b]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [flux2-vae, full_encoder_small_decoder]}}
 components:
   text_encoders: ["gpt_oss_20b_nvfp4 (CLIPLoader, type=lens)"]
   vae: "flux2-vae.safetensors"

@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Callable
 from datetime import date
 from functools import cache
 from importlib import resources
@@ -616,6 +617,12 @@ def fit_verdict(
         )
     return None
 
+
+
+def family_detector(learned_dir: Path | str | None = None) -> Callable[[str, str], str | None]:
+    """A (widget name, model filename) -> family function for many files: reads the index once."""
+    index = _detect_index(learned_dir)
+    return lambda widget, filename: _detect_over_refs([(widget, filename, "primary")], index)[0]
 
 
 def detect_family_from_filename(

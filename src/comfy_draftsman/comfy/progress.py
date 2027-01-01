@@ -18,6 +18,7 @@ import asyncio
 import contextlib
 import json
 import sys
+import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
@@ -54,6 +55,17 @@ def execution_error(data: dict[str, Any]) -> dict[str, Any]:
     return error
 
 
+def blocked_node(data: dict[str, Any]) -> dict[str, Any] | None:
+    """The first node skipped, and why, when an execution_error event is a branch that a
+    node before it blocked on purpose (ExecutionBlocker: a switch, a gate, an empty
+    mask). ComfyUI reports it like a failure, runs everything else and ends the job as a
+    success, and /history never mentions it. None for a real error."""
+    if data.get("exception_type") != "ExecutionBlocked":
+        return None
+    message = str(data.get("exception_message") or "").removeprefix("Execution Blocked: ")
+    return {"node_id": data.get("node_id"), "node_type": data.get("node_type"), "message": message}
+
+
 class ProgressTracker:
     """Listens on /ws and keeps the latest execution state per prompt_id.
 
@@ -71,6 +83,14 @@ class ProgressTracker:
     def ensure_running(self) -> None:
         if self._task is None or self._task.done():
             self._task = asyncio.get_running_loop().create_task(self._listen())
+
+    async def ready(self, timeout: float = 2.0) -> None:
+        """Listening, or ``timeout`` seconds tried: events sent before the socket is up
+        are gone, and a quick job's blocked branches are reported nowhere else."""
+        self.ensure_running()
+        deadline = time.monotonic() + timeout
+        while not self.connected and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -133,6 +153,9 @@ class ProgressTracker:
                     state["status"] = "finished"
             else:
                 state["status"] = "running"
+                if state.get("node") != data.get("node"):
+                    for key in ("step", "total", "percent"):  # the last node's steps
+                        state.pop(key, None)
                 state["node"] = data.get("node")
         elif kind == "progress":
             total = data.get("max") or 0
@@ -143,8 +166,21 @@ class ProgressTracker:
                 total=total,
                 percent=round(100.0 * data.get("value", 0) / total, 1) if total else None,
             )
+        elif kind == "progress_state":
+            # the only progress a V3 node sends; other nodes send "progress" as well
+            for node_id, node in (data.get("nodes") or {}).items():
+                total = node.get("max") or 0
+                if node.get("state") != "running" or total <= 1:  # 0 of 1: no steps to count
+                    continue
+                step = node.get("value") or 0
+                state.update(
+                    status="running", node=node.get("display_node_id") or node_id,
+                    step=step, total=total, percent=round(100.0 * step / total, 1),
+                )
         elif kind == "execution_success":
             state["status"] = "finished"
+        elif kind == "execution_error" and (stop := blocked_node(data)) is not None:
+            state.setdefault("blocked_nodes", []).append(stop)
         elif kind == "execution_error":
             state["status"] = "error"
             state["error"] = execution_error(data)

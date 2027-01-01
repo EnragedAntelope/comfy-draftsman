@@ -4,6 +4,9 @@ display_name: Ovis-Image
 detect:
   checkpoint_patterns: ["ovis_image", "ovis-image"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: ovis}, file_widgets: {clip_name: [ovis_2.5]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["ovis_2.5 (CLIPLoader, type=ovis)"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

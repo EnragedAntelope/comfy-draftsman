@@ -4,6 +4,9 @@ display_name: JoyAI Image Edit
 detect:
   checkpoint_patterns: ["joyai_image", "joyai-image", "joyimage"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: joyimage}, file_widgets: {clip_name: [qwen3vl_8b_joyimage]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [wan_2.1_vae, wan2_1_vae]}}
 components:
   text_encoders: ["qwen3vl_8b_joyimage_edit_int8_convrot (CLIPLoader, type=joyimage)"]
   vae: "wan_2.1_vae.safetensors"

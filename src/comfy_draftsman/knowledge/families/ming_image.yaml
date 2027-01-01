@@ -5,6 +5,9 @@ display_name: Ming-Image
 detect:
   checkpoint_patterns: ["ming_image", "ming-image"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: qwen_image}, file_widgets: {clip_name: {"0.2": [ming_image_0.2_ling], "": [ming_image_0.1_ling]}}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ming_image_vae]}}
 components:
   text_encoders: ["ming_image_0.1_ling_mini_2.0_int8_convrot (CLIPLoader, type=qwen_image)"]
   vae: "ming_image_vae_bf16.safetensors"

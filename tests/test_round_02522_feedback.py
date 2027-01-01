@@ -204,7 +204,7 @@ class _VideoClient(SweepClient):
         self.data = data
         self.extras: list[Any] = []
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         self.extras.append(extra_data)
         res = await super().run_and_wait(api, timeout, extra_data, front)
         res["outputs"].insert(0, {"filename": "c.mp4", "subfolder": "", "type": "output", "kind": "images"})

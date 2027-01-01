@@ -3,6 +3,9 @@ display_name: Wan Video
 detect:
   checkpoint_patterns: ["wan2", "wan_2", "wan-2", "wanvideo"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: wan}, file_widgets: {clip_name: [umt5_xxl]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: {5b: [wan2.2_vae], "": [wan_2.1_vae, wan2_1_vae]}}}
 components:
   text_encoders: ["umt5_xxl fp8 (CLIPLoader, type=wan)"]
   vae: "wan_2.1_vae.safetensors (2.2 uses same VAE except the 5B ti2v model)"
@@ -15,6 +18,7 @@ hardware:
     are the reason for the 24GB figure - between 8 and 24GB video is slow or
     will not fit at all. fp8_scaled 14B checkpoints are the low-VRAM path.
   source: "https://docs.comfy.org/installation/system_requirements"
+latent_node: EmptyHunyuanLatentVideo
 sampling:
   cfg: {min: 3.0, max: 6.0, default: 5.0}
   steps: {min: 20, max: 30, default: 25}

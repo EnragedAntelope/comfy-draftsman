@@ -1,6 +1,10 @@
 """Async HTTP client for a local ComfyUI instance.
 
-Endpoint shapes verified against ComfyUI 0.27.0 (July 2026):
+Endpoint shapes verified against ComfyUI 0.50.0 (December 2026), and the calls below
+against 0.3.50, 0.6.0 and 0.27.0. Every route goes out under /api, which each ComfyUI
+since 2024 serves; 0.50.0 deprecates the bare form. Two things are not under it: /ws
+and the static /templates files.
+
 - GET  /system_stats            -> {"system": {...}, "devices": [...]}
 - GET  /object_info             -> {class_type: schema, ...}  (~2.5 MB; cached here)
 - GET  /models                  -> [folder, ...]
@@ -9,6 +13,10 @@ Endpoint shapes verified against ComfyUI 0.27.0 (July 2026):
 - GET  /templates/{name}.json   -> UI-format workflow JSON (schema 0.4)
 - POST /prompt                  -> {"prompt_id", "number"} | 400 {"error", "node_errors"}
 - GET  /history/{prompt_id}     -> {prompt_id: {...}}
+- GET  /features                -> {"server_boot_id", ...}  (the id from 0.47.0)
+- POST /jobs/{id}/cancel        -> {"cancelled": bool}  (0.26.0; before it, /interrupt)
+
+Newer calls are tried and fall back on the answer. Nothing here compares versions.
 """
 
 from __future__ import annotations
@@ -19,7 +27,7 @@ import itertools
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 from urllib.parse import quote
 
@@ -27,7 +35,10 @@ import httpx
 import websockets
 
 from ..config import Config
-from .progress import execution_error
+from .progress import blocked_node, execution_error
+
+#: how often a cached object_info is checked against a ComfyUI restart
+_BOOT_CHECK_S = 15.0
 
 
 class ComfyValidationError(Exception):
@@ -63,6 +74,8 @@ class ComfyClient:
         )
         self._object_info: dict[str, Any] | None = None
         self.object_info_at = float("-inf")  # time.monotonic() of the last full read
+        self._boot_id: str | None = None  # the ComfyUI start that object_info came from
+        self._boot_checked = float("-inf")
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -73,6 +86,8 @@ class ComfyClient:
         Only transport-level failures (can't connect, DNS, connect timeout) become
         ComfyConnectionError; an HTTP response - even a 4xx/5xx - is returned for
         the caller's own raise_for_status/status handling."""
+        if not path.startswith(("/api/", "/templates/")):
+            path = f"/api{path}"
         try:
             return await self._http.request(method, path, **kwargs)
         except httpx.RequestError as e:
@@ -93,10 +108,31 @@ class ComfyClient:
     async def get_system_stats(self) -> dict[str, Any]:
         return await self._get_json("/system_stats")
 
+    async def _server_boot(self) -> str | None:
+        """The id ComfyUI gives each start; None when it has none or can't say."""
+        self._boot_checked = time.monotonic()
+        try:
+            response = await self._send("GET", "/features", timeout=5.0)
+            body = response.json() if response.status_code == 200 else None
+        except (ComfyConnectionError, ValueError):
+            return None
+        return body.get("server_boot_id") if isinstance(body, dict) else None
+
     async def get_object_info(self, refresh: bool = False) -> dict[str, Any]:
+        boot = None
+        if (
+            self._object_info is not None and not refresh
+            and self._boot_id and time.monotonic() - self._boot_checked >= _BOOT_CHECK_S
+        ):
+            # a restart is when packs are added and updated: the cache is then wrong
+            boot = await self._server_boot()
+            refresh = boot is not None and boot != self._boot_id
         if self._object_info is None or refresh:
+            # the id before the schemas: a restart between the two then shows at the next check
+            boot = boot or await self._server_boot()
             self._object_info = await self._get_json("/object_info")
             self.object_info_at = time.monotonic()
+            self._boot_id = boot
         return self._object_info
 
     async def get_node_schemas(self, class_types: list[str]) -> dict[str, Any]:
@@ -150,16 +186,25 @@ class ComfyClient:
         extra_data: dict[str, Any] | None = None,
         client_id: str | None = None,
         front: bool = False,
+        on_queued: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
+        """``on_queued`` gets the prompt id before the request goes out, so a caller that
+        is cancelled at any later moment still knows which job it left running. It is
+        called again if ComfyUI answers with an id of its own."""
+        prompt_id = str(uuid.uuid4())  # ComfyUI takes only the hyphenated form
         # client_id override: non-blocking runs queue under the ProgressTracker's
         # id so ITS socket receives the per-prompt events (ComfyUI routes them
         # to the queuing client's socket only).
-        payload: dict[str, Any] = {"prompt": api_prompt, "client_id": client_id or self.client_id}
+        payload: dict[str, Any] = {
+            "prompt": api_prompt, "client_id": client_id or self.client_id, "prompt_id": prompt_id,
+        }
         if front:
             # run next after the current job finishes; pending jobs stay queued
             payload["front"] = True
         if extra_data:
             payload["extra_data"] = extra_data
+        if on_queued:
+            on_queued(prompt_id)
         response = await self._send("POST", "/prompt", json=payload)
         if response.status_code == 400:
             try:
@@ -168,7 +213,10 @@ class ComfyClient:
                 body = {"error": {"message": response.text[:500]}}
             raise ComfyValidationError(body.get("error", {}), body.get("node_errors", {}))
         response.raise_for_status()
-        return response.json()
+        queued = response.json()
+        if on_queued and queued.get("prompt_id") not in (None, prompt_id):
+            on_queued(queued["prompt_id"])
+        return queued
 
     async def get_history(self, prompt_id: str) -> dict[str, Any]:
         history = await self._get_json(f"/history/{quote(prompt_id, safe='')}")
@@ -177,11 +225,17 @@ class ComfyClient:
     async def get_queue(self) -> dict[str, Any]:
         return await self._get_json("/queue")
 
-    async def interrupt(self, prompt_id: str) -> None:
-        """Stop this prompt if it is the one running; ComfyUI ignores the call when
-        another job has started since (an old ComfyUI ignores the id instead)."""
-        response = await self._send("POST", "/interrupt", json={"prompt_id": prompt_id})
+    async def interrupt(self, prompt_id: str) -> bool:
+        """Stop this prompt and no other. False when it had already finished."""
+        response = await self._send("POST", f"/jobs/{quote(prompt_id, safe='')}/cancel")
+        if response.status_code in (404, 405):
+            # before 0.26.0. It ignores the call when another job has started since
+            # (a very old ComfyUI ignores the id instead)
+            response = await self._send("POST", "/interrupt", json={"prompt_id": prompt_id})
+            response.raise_for_status()
+            return True
         response.raise_for_status()
+        return bool(response.json().get("cancelled", True))
 
     async def clear_queue(self) -> None:
         response = await self._send("POST", "/queue", json={"clear": True})
@@ -484,17 +538,20 @@ class ComfyClient:
         timeout: float = 600.0,
         extra_data: dict[str, Any] | None = None,
         front: bool = False,
+        on_queued: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Queue a prompt and wait for completion via the /ws event stream.
 
         Returns {"status", "prompt_id", "outputs" (image/video/audio files from
-        history), "error"?}.
+        history), "error"?, "blocked_nodes"?}. ``on_queued``: see queue_prompt.
         """
         # a fresh clientId per run: ComfyUI's handler for a closing socket pops its
         # sid, so a back-to-back reconnect under the same id loses every event
         sid = uuid.uuid4().hex
         async with self._event_stream(sid) as ws:
-            queued = await self.queue_prompt(api_prompt, extra_data=extra_data, front=front, client_id=sid)
+            queued = await self.queue_prompt(
+                api_prompt, extra_data=extra_data, front=front, client_id=sid, on_queued=on_queued
+            )
             prompt_id = queued["prompt_id"]
             # ComfyUI accepts a prompt (HTTP 200 + prompt_id) yet still returns
             # node_errors for nodes it rejected at validation, executing only the
@@ -502,6 +559,7 @@ class ComfyClient:
             # clean success with mysteriously-empty outputs.
             partial_node_errors = queued.get("node_errors") or {}
             error: dict[str, Any] | None = None
+            blocked: list[dict[str, Any]] = []
             timed_out = False
             ticks: dict[str, list[tuple[float, int, int]]] = {}  # node -> (time, step, steps)
             starts: list[tuple[float, str]] = []  # (time, node id) per 'executing' event
@@ -523,6 +581,9 @@ class ComfyClient:
                                 (time.monotonic(), data["value"], data.get("max") or 0)
                             )
                         if kind == "execution_error":
+                            if (stop := blocked_node(data)) is not None:
+                                blocked.append(stop)  # the rest of the graph still runs
+                                continue
                             error = data
                             break
                         if kind == "execution_interrupted":
@@ -596,6 +657,8 @@ class ComfyClient:
             # non-file return values (generated text, written paths, counts) -
             # omitted entirely when empty so the common case costs nothing
             result["data_outputs"] = data_outputs
+        if blocked:
+            result["blocked_nodes"] = blocked
         if error:
             result["error"] = execution_error(error)
         if partial_node_errors:

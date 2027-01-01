@@ -50,7 +50,7 @@ class _StubTracker:
 
     client_id = "offline-tracker"
 
-    def ensure_running(self) -> None:
+    async def ready(self) -> None:
         pass
 
     def snapshot(self, prompt_id):
@@ -73,11 +73,12 @@ def offline(tmp_path, monkeypatch):
     state = {"stats": _stats(48), "queued": []}
 
     with respx.mock(assert_all_called=False) as mock:
-        mock.get(f"{BASE}/system_stats").mock(
+        mock.get(f"{BASE}/api/system_stats").mock(
             side_effect=lambda request: httpx.Response(200, json=state["stats"])
         )
-        mock.get(f"{BASE}/object_info").mock(return_value=httpx.Response(200, json=OBJECT_INFO))
-        mock.get(f"{BASE}/queue").mock(
+        mock.get(f"{BASE}/api/object_info").mock(return_value=httpx.Response(200, json=OBJECT_INFO))
+        mock.get(f"{BASE}/api/features").mock(return_value=httpx.Response(404))
+        mock.get(f"{BASE}/api/queue").mock(
             return_value=httpx.Response(200, json={"queue_running": [], "queue_pending": []})
         )
 
@@ -85,7 +86,7 @@ def offline(tmp_path, monkeypatch):
             state["queued"].append(json.loads(request.content))
             return httpx.Response(200, json={"prompt_id": "offline-1"})
 
-        mock.post(f"{BASE}/prompt").mock(side_effect=_prompt)
+        mock.post(f"{BASE}/api/prompt").mock(side_effect=_prompt)
         state["mock"] = mock
         yield server, state
 
@@ -164,7 +165,7 @@ async def test_guidance_survives_an_unreachable_instance(offline):
     """The verdict is a bonus; a knowledge lookup must not become an error
     because ComfyUI happens to be down."""
     server, state = offline
-    state["mock"].get(f"{BASE}/system_stats").mock(side_effect=httpx.ConnectError("down"))
+    state["mock"].get(f"{BASE}/api/system_stats").mock(side_effect=httpx.ConnectError("down"))
     async with await _session(server) as mcp_session:
         guidance = _json(await mcp_session.call_tool("get_model_guidance", {"family": "flux"}))
     assert guidance["sampling"]
@@ -450,12 +451,12 @@ async def test_partner_nodes_without_an_api_key_fail_by_name(offline):
 
 async def test_manage_queue_clear_asks_before_dropping_a_foreign_job(offline):
     server, state = offline
-    state["mock"].get(f"{BASE}/queue").mock(
+    state["mock"].get(f"{BASE}/api/queue").mock(
         return_value=httpx.Response(
             200, json={"queue_running": [], "queue_pending": [[0, "someone-else", {}]]}
         )
     )
-    deleted = state["mock"].post(f"{BASE}/queue").mock(return_value=httpx.Response(200))
+    deleted = state["mock"].post(f"{BASE}/api/queue").mock(return_value=httpx.Response(200))
     async with await _session(
         server, elicitation_callback=_elicit("decline")
     ) as mcp_session:
@@ -466,12 +467,12 @@ async def test_manage_queue_clear_asks_before_dropping_a_foreign_job(offline):
 
 async def test_manage_queue_clear_proceeds_when_accepted(offline):
     server, state = offline
-    state["mock"].get(f"{BASE}/queue").mock(
+    state["mock"].get(f"{BASE}/api/queue").mock(
         return_value=httpx.Response(
             200, json={"queue_running": [], "queue_pending": [[0, "someone-else", {}]]}
         )
     )
-    cleared = state["mock"].post(f"{BASE}/queue").mock(return_value=httpx.Response(200))
+    cleared = state["mock"].post(f"{BASE}/api/queue").mock(return_value=httpx.Response(200))
     async with await _session(
         server, elicitation_callback=_elicit("accept", {"confirm": True})
     ) as mcp_session:
@@ -482,12 +483,12 @@ async def test_manage_queue_clear_proceeds_when_accepted(offline):
 
 async def test_manage_queue_without_elicitation_refuses_to_drop_foreign_work(offline):
     server, state = offline
-    state["mock"].get(f"{BASE}/queue").mock(
+    state["mock"].get(f"{BASE}/api/queue").mock(
         return_value=httpx.Response(
             200, json={"queue_running": [], "queue_pending": [[0, "someone-else", {}]]}
         )
     )
-    cleared = state["mock"].post(f"{BASE}/queue").mock(return_value=httpx.Response(200))
+    cleared = state["mock"].post(f"{BASE}/api/queue").mock(return_value=httpx.Response(200))
     async with await _session(server) as mcp_session:
         result = _json(await mcp_session.call_tool("manage_queue", {"action": "clear"}))
     assert result["status"] == "queue_confirmation_required"
@@ -496,7 +497,7 @@ async def test_manage_queue_without_elicitation_refuses_to_drop_foreign_work(off
 
 async def test_manage_queue_stays_silent_on_an_empty_queue(offline):
     server, state = offline
-    cleared = state["mock"].post(f"{BASE}/queue").mock(return_value=httpx.Response(200))
+    cleared = state["mock"].post(f"{BASE}/api/queue").mock(return_value=httpx.Response(200))
     async with await _session(
         server, elicitation_callback=_elicit("decline")
     ) as mcp_session:
@@ -553,12 +554,12 @@ async def test_manage_queue_confirm_is_the_escape_hatch(offline):
     """Without it a client that cannot elicit could never clear a queue holding
     someone else's job - worse than the behavior this gate replaced."""
     server, state = offline
-    state["mock"].get(f"{BASE}/queue").mock(
+    state["mock"].get(f"{BASE}/api/queue").mock(
         return_value=httpx.Response(
             200, json={"queue_running": [], "queue_pending": [[0, "someone-else", {}]]}
         )
     )
-    cleared = state["mock"].post(f"{BASE}/queue").mock(return_value=httpx.Response(200))
+    cleared = state["mock"].post(f"{BASE}/api/queue").mock(return_value=httpx.Response(200))
     async with await _session(server) as mcp_session:
         result = _json(
             await mcp_session.call_tool("manage_queue", {"action": "clear", "confirm": True})

@@ -7,6 +7,7 @@ These prove the full loop: discover -> build -> validate -> render -> outputs.
 import json
 import os
 
+import httpx
 import pytest
 
 from comfy_draftsman.comfy.client import ComfyClient
@@ -283,7 +284,12 @@ async def test_widget_layout_matches_frontend_blueprints(live_client):
     runs still pass - they share the map. Lengths are not compared: blueprints
     predate widgets added since (TextGenerate's mtp) and frontend-only widgets."""
     object_info = await live_client.get_object_info()
-    index = await live_client._get_json("/global_subgraphs")
+    try:
+        index = await live_client._get_json("/global_subgraphs")
+    except httpx.HTTPStatusError as e:
+        if e.response.status_code != 404:
+            raise
+        pytest.skip("this ComfyUI predates bundled blueprints")
     blueprints = [k for k, v in index.items() if v.get("source") == "templates"]
     if not blueprints:
         pytest.skip("this instance serves no bundled blueprints")

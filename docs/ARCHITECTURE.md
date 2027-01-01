@@ -23,7 +23,8 @@ src/comfy_draftsman/
 │   ├── annotate.py    # organize_workflow: titles, groups, notes, knob highlights
 │   ├── layout.py      # staged auto-layout, overlap resolve and nudge
 │   ├── lorabase.py    # which model file each LoRA lands on; training-base variant check
-│   └── port.py        # cross-family model ports
+│   ├── port.py        # cross-family model ports
+│   └── port_loaders.py # ... their loaders: which to swap, for what, which file
 ├── comfy/
 │   ├── client.py      # httpx client for ComfyUI REST endpoints
 │   ├── catalog.py     # object_info search/summaries; safetensors metadata digest
@@ -189,15 +190,113 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   boundary-side slot index pointing into those lists.
 - The instance node exposes only *some* boundary inputs as sockets — match
   instance input slots to definition inputs **by name**, never by position.
-- Widget promotion: `instance.properties.proxyWidgets` is a list of
-  `[innerNodeId, widgetName]`; a non-empty instance `widgets_values` zips
-  positionally over it and overrides the inner nodes' own values. Bundled
-  templates ship it empty (inner defaults hold).
+- **An instance's own `widgets_values` are what runs**, not the inner nodes' copies.
+  `subgraph.host_widgets` says what each position sets, in either form a file can have:
+  - Frontend 1.46.3 and later (ComfyUI 0.29.0): one value per definition input that
+    feeds an inner widget, in definition input order. Nothing in the file says so; the
+    rule was read from the frontend's `SubgraphNode.ts` and checked on the 151 such
+    instances in the bundled templates.
+  - Older: `properties.proxyWidgets`, a list of `[innerNodeId, widgetName]` the values
+    zip over. Bundled templates of that age ship no values, so inner defaults hold.
+    `["-1", name]` means the definition input of that name, not a node.
+  - Converting an older file, the editor keeps entries it can't convert in
+    `properties.proxyWidgetErrorQuarantine`. A `hostValue` there wins over
+    `widgets_values` at every load until the editor saves the node, so `from_ui` moves it
+    into place (`take_quarantined`); left in, it would undo an edit.
+
+  One input can feed several inner widgets, and a value can pass into a nested
+  instance, whose input is matched by its own name before its inner widget's (two prompts
+  are both called `text` inside). `null` means "not set here": the inner value holds.
+  The editor shows a saved `null` as empty instead, so `fill_holes` replaces one with the
+  inner value on import and after a definition edit.
+- `_expand` writes those values into a **copy** of the inner node's list. The list is the
+  definition's, shared by every instance.
+- `set_widget` on an instance sets a value it holds. `set_widget_in_definition` refuses
+  one that every instance overrides, since no run would see it. A definition edit that
+  drops an exposed setting realigns the instances by name (`model.update_subgraph`).
+- Seeds roll where their value is held (`model._roll_subgraph_seeds`): on the instance, on
+  a nested instance, or in the definition when no instance holds one. As in the browser, a
+  definition rolls once however many instances share it, and a linked seed stays.
 - Flattened node ids follow the frontend's `instanceId:innerId` convention in
   provenance/reporting; nesting recurses (depth-capped).
 - `validate()` flattens first, so inner nodes get full checks with subgraph
-  provenance on each finding. `edit_workflow` ops deliberately do **not**
-  reach inside definitions — rebuild flat to modify internals.
+  provenance on each finding: the ids the `*_in_definition` edit ops take, or the
+  `set_widget` call when the instance holds the value (`subgraph.held_at`).
+
+## Porting to another model family
+
+`graph/port.py` works in two stages, because a subgraph's nodes and its settings live in
+different places:
+
+1. **Nodes** are swapped in each graph: the top level and every definition in use
+   (`Level`). Links keep their ids and only change origin, so a loader that feeds the
+   subgraph's own output stays connected. An exposed file setting is handed to the new
+   loader with a new label, unless it also feeds a node that stays. One with no successor
+   (the second text encoder) is removed from the definition and from every node showing it.
+2. **Settings** are decided on the flattened graph and written where the value that runs is
+   held (`subgraph.holder`): the node, the subgraph node that exposes it (also a nested
+   one), or the definition. Muted and bypassed subgraphs are opened too.
+
+Which loaders to swap (`port_loaders.plan`) is decided on the flattened graph by what their
+output reaches: a model that gets to a sampler, a text encoder whose conditioning meets that
+model, a VAE that decodes its latent. The rest stays, as does a model that is the target family
+already. A model with a name no family claims is kept too if its text encoder is the target's.
+
+What they become comes from the family's `loader_nodes`:
+
+```yaml
+loader: unet_clip_vae            # or checkpoint: everything below comes from one file
+loader_nodes:                    # the model loader is UNETLoader unless `model` says else
+  clip: {class: CLIPLoader, widgets: {type: wan}, file_widgets: {clip_name: [umt5_xxl]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: {5b: [wan2.2_vae], "": [wan_2.1_vae]}}}
+```
+
+- File patterns are best first. A whole file name matches only that file, `*` is a wildcard,
+  `!part` rules a file out, anything else is part of the path. Where the file depends on the
+  model, they are keyed by a part of the model's file name (`""` is any).
+- Model files are told apart by the family their name belongs to (`knowledge.family_detector`),
+  not by these patterns: "flux" is in "flux2". Among several, one for the same job wins
+  (edit for edit, high noise for high noise), then the plainest name.
+- The picked model file decides the variant, and that the sampler settings.
+- Leave `loader_nodes` out for a family that needs more than these three files. Under
+  `loader: checkpoint` a role listed there is one the checkpoint lacks. Both are flagged.
+- `tests/test_round_02528_port_loaders.py` holds what each family's official template loads,
+  offers all those files at once, and expects each family to pick its own.
+
+What a port can't do it puts in `flags`: a setting wired from another node (a link wins over
+the widget, so setting that would do nothing), a file that is not installed or has several
+candidates, a value outside the node's range (SDTurboScheduler's 10 steps), and what was made
+for the old model (LoRA, ControlNet). The server ports a copy, so an error leaves the workflow as
+it was.
+
+## Talking to ComfyUI
+
+`comfy/client.py` uses ComfyUI's own HTTP and websocket API, the one the browser uses;
+there is no other dependency on ComfyUI. Checked live on 0.3.50, 0.6.0, 0.27.0 and
+0.50.0.
+
+- **No version checks.** A newer call is tried and falls back on the answer, so an old
+  instance costs one 404. `_version_note` only names an untested version to the agent.
+- **Routes go out under `/api`** (`_send` adds it). Every ComfyUI since 2024 serves them,
+  and 0.50.0 logs a deprecation warning for the bare form. `/ws` and the static
+  `/templates` files are not under it.
+- **Draftsman picks the `prompt_id`** and records it before the request goes out
+  (`on_queued`). Recorded from the result, a run in progress or abandoned by its caller
+  looked like somebody else's job, and stopping it asked the user first.
+- **Cancel is per job**: `POST /api/jobs/{id}/cancel` (0.26.0), else `/interrupt` with the
+  id. With `--max-concurrent-workflows` more than one prompt can be running.
+- **`/object_info` is re-read after a restart**: `/api/features` carries a
+  `server_boot_id` (0.47.0), compared at most every 15 s. Without one the cache is
+  refreshed as before, when validation finds an error.
+- **`ExecutionBlocked` is not a failure.** A node that blocks its branch with a message
+  (ExecutionBlocker) sends an ordinary `execution_error` event, then the rest of the graph
+  runs and the job succeeds. The event names the first node *skipped*, not the one that
+  blocked, and `/history` keeps nothing of it, so `blocked_nodes` comes from the
+  websocket only.
+- **V3 nodes report steps only in `progress_state`.** Every node passes through it as 0
+  of 1, which is not a step count.
+- **A background run waits for the tracker's socket** (`ProgressTracker.ready`, 2 s at
+  most). Events sent before it is up are gone.
 
 ## Gotchas (hard-won; do not relearn)
 
@@ -282,7 +381,7 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - **Subgraph edit ops** — editing subgraph definitions parses them into
   Workflow objects internally; nested definitions (depth > 1) raise
   NotImplementedError.
-- **proxyWidgets** — removing an inner node may invalidate instance
+- **proxyWidgets** — removing an inner node may invalidate an older file's
   proxyWidgets overrides — a warning is returned in the op result.
 - **MCPServer image returns must be a bare `Image` or a list element** — a dict
   that *contains* an `Image` (e.g. `{"image": Image(...)}`) is repr'd into text
@@ -342,7 +441,10 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   nodes (`python_module` not under `custom_nodes`); third-party nodes that
   repopulate combos client-side (wildcard/LoRA/style pickers) get a non-blocking
   warning. Keeps the "is this model installed" check strict without flooding on
-  client-populated pickers. `validate_workflow`/`diagnose_workflow` also cap
+  client-populated pickers. An **empty** list is a folder with no file in it, and
+  ComfyUI rejects every value there, so it blocks the same way; only the two lists
+  the editor fills itself are exempt (`validate._editor_fills`). A pack's empty list
+  with a model file name in it is a warning. `validate_workflow`/`diagnose_workflow` also cap
   returned findings (errors always kept) for token discipline.
 - **Display nodes are layout companions, not outputs.** `organize_workflow`
   treats Show Text-style and `PreviewImage`-style nodes as *companions*: they
@@ -365,11 +467,12 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   response, not the job.** The long-render pattern is
   `run_workflow(wait=False, front=False)` → poll `get_run_status` → `save_output`
   once it finishes — the only path that survives a render that outlives the
-  response. `asyncio.timeout` (`client.py:345`) cancels the synchronous
+  response. `asyncio.timeout` in `client.run_and_wait` cancels the synchronous
   response, NOT the ComfyUI job: the run continues server-side and the render
   still lands in ComfyUI's output tree. If the prompt_id was lost mid-run, it
-  is recoverable from `manage_queue(status)`'s `draftsman_submitted` map
-  (`server.py:2218`), or by a direct `/history/<prompt_id>` lookup. draftsman
+  is recoverable from `manage_queue(status)`'s `draftsman_submitted` map while
+  the job is queued or running (it is recorded when the run is sent), and by a
+  direct `/history/<prompt_id>` lookup after that. draftsman
   intentionally does NOT auto-convert a timed-out `wait=True` into a background
   run: the agent that called `wait=True` meant the synchronous contract, and
   auto-conversion would silently change the response it receives — same logic
@@ -443,7 +546,9 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   schema, while the browser restores it correctly by name. `widgets.realign_by_name`
   rebuilds the array only when the names the schema knows hold exactly the positional
   values in order: then nobody edited just one record, and no pack JS widget sits in the
-  array (the rebuild would drop it and shift the saved file). Anything else that
+  array (the rebuild would drop it and shift the saved file). A parameter added
+  mid-list may make no value differ: its name is just absent from the saved names,
+  which counts as drift too. Subgraph instances save names as well. Anything else that
   disagrees is reported in `value_conflicts` and the positional value stays. A schema
   whose `control_after_generate` is a string names that widget after it (`randomize`).
 - **`socket_names` is required on every path that REBUILDS an existing node's
@@ -867,7 +972,7 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - **A `set_widget` by `index` is checked when the position has a name.**
   `server._index_write_value` names the position (`_widget_names`: the pack's saved
   names, else the schema walk when `positional_mapping_plausible`) and runs the same
-  check as a by-name write; on a subgraph instance the proxy entry names the inner
+  check as a by-name write; on a subgraph instance `host_widgets` names the inner
   node. Only a position nothing names (pack state past the schema) stays raw. Agents
   reach for `index` whenever a summary shows bare value lists, so `inspect_workflow`
   prints `widget_names` beside them, inner subgraph nodes included.
@@ -905,12 +1010,18 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - **Multi-word `search_nodes`.** The full phrase ranks first; nodes matching
   only some of the words follow (more words first), and core nodes lead pack
   nodes at equal rank, so "face crop" reaches MediaPipeFaceLandmarker and
-  CropByBBoxes even when a pack node's description holds the phrase.
+  CropByBBoxes even when a pack node's description holds the phrase. A node's own
+  `search_aliases` count like its display name ("ckpt" is in no name or description),
+  and deprecated nodes, which the editor's search hides, come last.
 - **One websocket clientId per `run_and_wait`.** ComfyUI's `/ws` handler pops the
   socket's sid in its `finally`, so a socket that closes while a new one with the same
   `clientId` connects can remove the new one, and that run never sees its events.
   `run_and_wait` queues under a fresh uuid each call; the ProgressTracker keeps its
   own long-lived id.
+- **An op key's type is checked once, up front** (`server._KEY_TYPES`), so handlers can
+  use `int(op["node_id"])` and `op["title"]` as they are. A new op key needs an entry
+  there; `test_no_malformed_op_raises` feeds every key of every op bad values. `null` in
+  an optional key means "not given".
 - **Edit batches are all or nothing.** `edit_workflow` runs the ops on a
   `copy.deepcopy` first; any failure returns `applied: []` and changes nothing, then
   the real apply runs. Before 0.25.5 the ops before a failure were kept, so a retry

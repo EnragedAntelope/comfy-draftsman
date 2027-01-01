@@ -41,7 +41,7 @@ class RelocClient:
     async def get_object_info(self, refresh: bool = False):
         return {}
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         return {
             "status": "success",
             "prompt_id": "p1",
@@ -167,7 +167,7 @@ class VideoClient(RelocClient):
             }
         }
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         return {
             "status": "success",
             "prompt_id": "p1",
@@ -226,14 +226,14 @@ class QueueOnlyClient(RelocClient):
     def _ws_url(self, client_id=None):
         return f"ws://comfy.test/ws?clientId={client_id}"
 
-    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False):
+    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False, on_queued=None):
         return {"prompt_id": "queued-1"}
 
 
 class _NoopTracker:
     client_id = "tracker-1"
 
-    def ensure_running(self):
+    async def ready(self):
         pass
 
 

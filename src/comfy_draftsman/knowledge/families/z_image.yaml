@@ -5,6 +5,9 @@ display_name: Z-Image
 detect:
   checkpoint_patterns: ["z_image", "z-image", "zimage"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: lumina2}, file_widgets: {clip_name: [qwen_3_4b]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["qwen_3_4b (bf16 / fp8_mixed / fp4_mixed; CLIPLoader, type=lumina2)"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

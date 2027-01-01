@@ -168,11 +168,11 @@ class QueueClient:
             "queue_pending": [[i, f"q{i}"] for i in range(self.pending)],
         }
 
-    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False):
+    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False, on_queued=None):
         self.queued_front = front
         return {"prompt_id": "p1"}
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         self.queued_front = front
         return {"status": "success", "prompt_id": "p1", "outputs": []}
 
@@ -180,7 +180,7 @@ class QueueClient:
 class StubTracker:
     client_id = "tracker-client"
 
-    def ensure_running(self):
+    async def ready(self):
         pass
 
     def snapshot(self, prompt_id):
@@ -250,7 +250,7 @@ async def test_client_sends_front_flag():
         captured.update(json.loads(request.content))
         return httpx.Response(200, json={"prompt_id": "p1"})
 
-    respx.post(f"{BASE}/prompt").mock(side_effect=record)
+    respx.post(f"{BASE}/api/prompt").mock(side_effect=record)
     client = ComfyClient(Config(comfyui_url=BASE))
     try:
         await client.queue_prompt({"1": {"class_type": "X", "inputs": {}}}, front=True)

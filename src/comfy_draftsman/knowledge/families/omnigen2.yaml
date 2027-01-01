@@ -4,6 +4,9 @@ display_name: OmniGen2
 detect:
   checkpoint_patterns: ["omnigen2", "omnigen_2", "omnigen-2"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: omnigen2}, file_widgets: {clip_name: [qwen_2.5_vl_fp16]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [ae.safetensors, ae.sft]}}
 components:
   text_encoders: ["qwen_2.5_vl_fp16 (CLIPLoader, type=omnigen2)"]
   vae: "ae.safetensors (the FLUX.1 VAE)"

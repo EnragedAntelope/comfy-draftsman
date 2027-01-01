@@ -7,6 +7,9 @@ display_name: FLUX 3 Image Klein
 detect:
   checkpoint_patterns: ["flux3", "flux_3", "flux-3"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: flux3}, file_widgets: {clip_name: [qwen3vl_4b, "*qwen3*vl*4b*"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [flux2-vae, full_encoder_small_decoder]}}
 components:
   text_encoders: ["qwen3vl_4b_bf16 or qwen3vl_4b_int8_convrot (CLIPLoader, type=flux3)"]
   vae: "flux2-vae.safetensors"

@@ -536,7 +536,7 @@ class SweepClient:
     async def get_object_info(self, refresh=False):
         return SWEEP_OI
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         self.apis.append(api)
         n = len(self.apis)
         return {

@@ -438,5 +438,6 @@ def test_port_skips_a_misaligned_pack_node():
 
     wf = _wf(_node(1, "CharBuilder", [None, 30, "calm"]))
     changes: list[str] = []
-    assert port._set_if_valid(wf, 1, "style", "wild", PACK_OI, changes) is True
+    settings = port._Settings(wf, port.levels_of(wf), PACK_OI, changes, [])
+    assert settings.set(1, "style", "wild") is True
     assert wf.nodes[1].widgets_values == [None, 30, "calm"] and not changes

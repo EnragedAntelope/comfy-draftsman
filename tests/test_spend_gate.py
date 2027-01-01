@@ -151,11 +151,11 @@ class SpendClient:
     async def get_queue(self):
         return self.queue
 
-    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False):
+    async def queue_prompt(self, api, extra_data=None, client_id=None, front=False, on_queued=None):
         self.queued += 1
         return {"prompt_id": "spend-1"}
 
-    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False):
+    async def run_and_wait(self, api, timeout=600.0, extra_data=None, front=False, on_queued=None):
         self.queued += 1
         return {"status": "success", "prompt_id": "spend-1", "outputs": []}
 
@@ -163,7 +163,7 @@ class SpendClient:
 class StubTracker:
     client_id = "t"
 
-    def ensure_running(self):
+    async def ready(self):
         pass
 
 

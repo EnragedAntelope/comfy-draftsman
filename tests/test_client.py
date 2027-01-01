@@ -18,7 +18,7 @@ def client(config):
 async def test_connection_failure_is_actionable(client):
     # A transport-level failure (instance down / wrong URL) becomes a clear,
     # named error instead of a raw httpx.ConnectError the agent can't act on.
-    respx.get(f"{BASE}/system_stats").mock(side_effect=httpx.ConnectError("refused"))
+    respx.get(f"{BASE}/api/system_stats").mock(side_effect=httpx.ConnectError("refused"))
     with pytest.raises(ComfyConnectionError) as exc:
         await client.get_system_stats()
     message = str(exc.value)
@@ -30,14 +30,14 @@ async def test_connection_failure_is_actionable(client):
 async def test_http_error_status_is_not_masked_as_connection_error(client):
     # A real HTTP response (even 500) is NOT a connection failure - it must still
     # raise the normal HTTPStatusError so callers' status handling works.
-    respx.get(f"{BASE}/system_stats").mock(return_value=httpx.Response(500))
+    respx.get(f"{BASE}/api/system_stats").mock(return_value=httpx.Response(500))
     with pytest.raises(httpx.HTTPStatusError):
         await client.get_system_stats()
 
 
 @respx.mock
 async def test_get_system_stats(client):
-    respx.get(f"{BASE}/system_stats").mock(
+    respx.get(f"{BASE}/api/system_stats").mock(
         return_value=httpx.Response(200, json={"system": {"comfyui_version": "0.27.0"}})
     )
     stats = await client.get_system_stats()
@@ -46,7 +46,8 @@ async def test_get_system_stats(client):
 
 @respx.mock
 async def test_object_info_is_cached(client):
-    route = respx.get(f"{BASE}/object_info").mock(
+    respx.get(f"{BASE}/api/features").mock(return_value=httpx.Response(404))
+    route = respx.get(f"{BASE}/api/object_info").mock(
         return_value=httpx.Response(200, json={"KSampler": {"name": "KSampler"}})
     )
     first = await client.get_object_info()
@@ -57,7 +58,8 @@ async def test_object_info_is_cached(client):
 
 @respx.mock
 async def test_object_info_refresh_bypasses_cache(client):
-    route = respx.get(f"{BASE}/object_info").mock(
+    respx.get(f"{BASE}/api/features").mock(return_value=httpx.Response(404))
+    route = respx.get(f"{BASE}/api/object_info").mock(
         return_value=httpx.Response(200, json={"KSampler": {}})
     )
     await client.get_object_info()
@@ -67,7 +69,7 @@ async def test_object_info_refresh_bypasses_cache(client):
 
 @respx.mock
 async def test_list_models(client):
-    respx.get(f"{BASE}/models/checkpoints").mock(
+    respx.get(f"{BASE}/api/models/checkpoints").mock(
         return_value=httpx.Response(200, json=["a.safetensors", "sub\\b.safetensors"])
     )
     models = await client.list_models("checkpoints")
@@ -76,7 +78,7 @@ async def test_list_models(client):
 
 @respx.mock
 async def test_list_model_folders(client):
-    respx.get(f"{BASE}/models").mock(
+    respx.get(f"{BASE}/api/models").mock(
         return_value=httpx.Response(200, json=["checkpoints", "loras"])
     )
     assert await client.list_model_folders() == ["checkpoints", "loras"]
@@ -105,7 +107,7 @@ async def test_get_template_workflow(client):
 
 @respx.mock
 async def test_queue_prompt_posts_api_format(client):
-    route = respx.post(f"{BASE}/prompt").mock(
+    route = respx.post(f"{BASE}/api/prompt").mock(
         return_value=httpx.Response(200, json={"prompt_id": "abc", "number": 3})
     )
     result = await client.queue_prompt({"1": {"class_type": "KSampler", "inputs": {}}})
@@ -120,7 +122,7 @@ async def test_queue_prompt_posts_api_format(client):
 
 @respx.mock
 async def test_queue_prompt_validation_error_raises_with_details(client):
-    respx.post(f"{BASE}/prompt").mock(
+    respx.post(f"{BASE}/api/prompt").mock(
         return_value=httpx.Response(
             400,
             json={
@@ -138,7 +140,7 @@ async def test_queue_prompt_validation_error_raises_with_details(client):
 
 @respx.mock
 async def test_get_history_for_prompt(client):
-    respx.get(f"{BASE}/history/abc").mock(
+    respx.get(f"{BASE}/api/history/abc").mock(
         return_value=httpx.Response(200, json={"abc": {"status": {"completed": True}}})
     )
     hist = await client.get_history("abc")

@@ -7,9 +7,13 @@ detect:
   checkpoint_patterns: ["moss_image", "moss-image", "mossimage"]
   clip_types: ["moss_image"]
 loader: unet_clip_vae
+loader_nodes:
+  clip: {class: CLIPLoader, widgets: {type: moss_image}, file_widgets: {clip_name: [qwen3.5_9b, "!_pe_"]}}
+  vae: {class: VAELoader, file_widgets: {vae_name: [flux2-vae, full_encoder_small_decoder]}}
 components:
   text_encoders: ["qwen3.5 9B (CLIPLoader, type=moss_image)"]
   vae: "flux2-vae.safetensors (the small flux2 VAE also works)"
+latent_node: EmptyFlux2LatentImage
 sampling:
   cfg: {default: 3}
   steps: {default: 30}

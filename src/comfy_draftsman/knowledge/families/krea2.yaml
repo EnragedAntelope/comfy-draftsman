@@ -15,12 +15,11 @@ loader_nodes:
     class: UNETLoader
     file_widget: unet_name
     file_patterns: ["krea2"]
-    widgets: {weight_dtype: default}
     output: MODEL
   clip:
     class: CLIPLoader
     file_widget: clip_name
-    file_patterns: ["qwen3vl", "qwen_3", "qwen3", "qwen"]
+    file_patterns: ["qwen3vl_4b", "*qwen3*vl*4b*"]
     widgets: {type: krea2}
     output: CLIP
   vae:
@@ -28,6 +27,7 @@ loader_nodes:
     file_widget: vae_name
     file_patterns: ["qwen_image_vae", "krea"]
     output: VAE
+latent_node: EmptyLatentImage
 sampling:
   cfg: {min: 1.0, max: 1.0, default: 1.0}
   steps: {min: 6, max: 12, default: 8}
