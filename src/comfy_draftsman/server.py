@@ -802,7 +802,8 @@ async def get_instance_info() -> dict[str, Any]:
     ]
     return {
         "url": _config().display_url,
-        "comfyui_version": stats.get("system", {}).get("comfyui_version"),
+        "comfyui_version": (version := stats.get("system", {}).get("comfyui_version")),
+        **_version_note(version),
         "os": stats.get("system", {}).get("os"),
         "devices": devices,
         "queue_running": len(queue.get("queue_running", [])),
@@ -811,6 +812,20 @@ async def get_instance_info() -> dict[str, Any]:
         "relocation": _mount_status(),
         "knowledge_families": knowledge.list_families(_config().learned_dir),
     }
+
+
+# The oldest ComfyUI the integration tests were run against. Newer features are tried
+# and fall back on the answer, so this gates nothing: it only names a likely cause.
+_OLDEST_TESTED = (0, 3, 50)
+
+
+def _version_note(version: Any) -> dict[str, str]:
+    found = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(version or ""))
+    if not found or tuple(map(int, found.groups())) >= _OLDEST_TESTED:
+        return {}
+    oldest = ".".join(map(str, _OLDEST_TESTED))
+    return {"version_note": f"older than ComfyUI {oldest}, the oldest version draftsman is tested with: "
+                            "if something misbehaves, suggest updating ComfyUI first"}
 
 
 def _output_dir(system: dict[str, Any]) -> str | None:
@@ -2038,6 +2053,44 @@ _OP_SPECS: dict[str, tuple[set[str], set[str]]] = {
 }
 
 
+def _is_number(v: Any) -> bool:
+    return isinstance(v, int | float) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _is_int(v: Any) -> bool:
+    return (_is_number(v) and v == int(v)) or (isinstance(v, str) and v.lstrip("-").isdecimal())
+
+
+def _is_node_id(v: Any) -> bool:
+    return _is_int(v) or (isinstance(v, str) and bool(v))  # a ref from add_node
+
+
+def _is_str(v: Any) -> bool:
+    return isinstance(v, str)
+
+
+# What each op key must hold: checked before any op runs, so a null or a list where
+# an id belongs reads as "operation N: ..." and not as a Python TypeError. `value` is
+# absent on purpose: what it may be depends on the widget, which checks it.
+_KEY_TYPES: dict[str, tuple[Callable[[Any], bool], str]] = {
+    **dict.fromkeys(("node_id", "from_node", "to_node"), (_is_node_id, "a node id or a ref")),
+    "node_ids": (lambda v: isinstance(v, list | tuple) and all(map(_is_node_id, v)), "a list of node ids"),
+    **dict.fromkeys(("group_id", "index"), (_is_int, "an integer")),
+    "mode": (lambda v: _is_int(v) and 0 <= int(v) <= 4, "0 (normal), 2 (mute) or 4 (bypass)"),
+    "from_output": (lambda v: _is_str(v) or _is_int(v), "an output name or slot number"),
+    "widgets": (lambda v: isinstance(v, dict), "an object of {widget name: value}"),
+    **dict.fromkeys(
+        ("class_type", "title", "input", "to_input", "definition_id", "from_workflow", "color", "bgcolor", "ref",
+         "old", "new", "file_path"),
+        (_is_str, "a string"),
+    ),
+    **dict.fromkeys(("width", "height"), (_is_int, "a whole number of pixels")),
+    "pos": (lambda v: isinstance(v, list | tuple) and len(v) == 2 and all(map(_is_number, v)), "[x, y]"),
+    "size": (lambda v: isinstance(v, list | tuple) and len(v) == 2 and all(map(_is_number, v)), "[w, h]"),
+    "bounding": (lambda v: isinstance(v, list | tuple) and len(v) == 4 and all(map(_is_number, v)), "[x, y, w, h]"),
+}
+
+
 def _instance_widget(wf: Workflow, node: Any, op: dict[str, Any]) -> tuple[int, HostWidget] | None:
     """Where a set_widget/replace_in_widget on a subgraph instance lands: (position,
     what it sets); None for an ordinary node. An instance holds a value for some of the
@@ -2217,7 +2270,7 @@ def _set_resolution(
     (ModelSamplingFlux, JigsawHiRes) at once. A dimension fed by a PrimitiveNode
     sets the primitive; one fed by anything else is disconnected first. Every
     value is checked before anything changes."""
-    size = {"width": op["width"], "height": op["height"]}
+    size = {"width": int(op["width"]), "height": int(op["height"])}
     nodes = resolution_nodes(wf, object_info)
     if not nodes:
         raise ValueError(
@@ -2329,10 +2382,10 @@ _WIDGET_OP_ALIASES = {"widget": "input"}
 
 
 def _alias_keys(op: Any) -> Any:
-    if not isinstance(op, dict) or op.get("op") not in _OP_SPECS:
+    if not isinstance(op, dict) or not isinstance(op.get("op"), str) or op["op"] not in _OP_SPECS:
         return op
     required, optional = _OP_SPECS[op["op"]]
-    out = dict(op)
+    out = {k: v for k, v in op.items() if v is not None or k not in optional}  # null = not given
     aliases = {**_KEY_ALIASES, **(_WIDGET_OP_ALIASES if "widget" in op["op"] else {})}
     for alias, real in aliases.items():
         if alias in out and real not in out and real in required | optional and alias not in required | optional:
@@ -2357,8 +2410,10 @@ def _value_from_file(index: int, op: dict[str, Any]) -> dict[str, Any]:
 def _check_op(index: int, op: dict[str, Any]) -> str:
     """Validate one op against _OP_SPECS; returns the op kind or raises with
     the exact schema of the failing op."""
+    if not isinstance(op, dict):
+        raise ValueError(f"operation {index}: must be an object with an 'op' key, got {_clip(repr(op))}")
     kind = op.get("op")
-    if kind not in _OP_SPECS:
+    if not isinstance(kind, str) or kind not in _OP_SPECS:
         raise ValueError(
             f"operation {index}: unknown op {kind!r}; valid ops: {sorted(_OP_SPECS)}"
         )
@@ -2372,6 +2427,10 @@ def _check_op(index: int, op: dict[str, Any]) -> str:
         close = difflib.get_close_matches(key, allowed, n=1)
         hint = f" (did you mean {close[0]!r}?)" if close else ""
         problems.append(f"unexpected key {key!r}{hint}")
+    for key in sorted(op.keys() & allowed & _KEY_TYPES.keys()):
+        check, wanted = _KEY_TYPES[key]
+        if not check(op[key]):
+            problems.append(f"'{key}' must be {wanted}, got {_clip(repr(op[key]))}")
     if problems:
         schema = f"'{kind}' requires {sorted(required)}"
         if optional:
@@ -2442,12 +2501,14 @@ def _apply_ops(
 ) -> None:
     """Apply edit ops in order, appending to ``applied``/``touched`` as it goes so a
     failing op still reports what landed before it. Raises ValueError/KeyError."""
+    if not isinstance(operations, list):
+        raise ValueError(f"operations must be a list of op objects, got {_clip(repr(operations))}")
     operations = [_alias_keys(op) for op in operations]
     # every malformed op in one error, not one per round trip
     problems = []
     for index, op in enumerate(operations):
         try:
-            if "file_path" in op and op.get("op") in ("set_widget", "set_widget_in_definition"):
+            if isinstance(op, dict) and "file_path" in op and op.get("op") in ("set_widget", "set_widget_in_definition"):
                 operations[index] = op = _value_from_file(index, op)
             _check_op(index, op)
         except ValueError as e:
@@ -2676,13 +2737,9 @@ def _apply_ops(
             node_id = int(op["node_id"])
             node = wf.nodes[node_id]
             pos = op["pos"]
-            if not (isinstance(pos, list | tuple) and len(pos) == 2):
-                raise ValueError(f"set_pos: 'pos' must be [x, y]; got {pos!r}")
             node.pos = [float(pos[0]), float(pos[1])]
             if "size" in op:
                 size = op["size"]
-                if not (isinstance(size, list | tuple) and len(size) == 2):
-                    raise ValueError(f"set_pos: 'size' must be [w, h]; got {size!r}")
                 node.size = [float(size[0]), float(size[1])]
                 drawn = [max(node.size[0], title_width(node, object_info)), max(node.size[1], min_height(node, object_info))]
                 raised = drawn != node.size
@@ -2707,10 +2764,7 @@ def _apply_ops(
                 node_ids = [int(nid) for nid in op["node_ids"]]
                 group.bounding = wf.group_bounding_for(node_ids)
             if "bounding" in op:
-                box = op["bounding"]
-                if not (isinstance(box, list | tuple) and len(box) == 4):
-                    raise ValueError(f"set_group: 'bounding' must be [x, y, w, h]; got {box!r}")
-                group.bounding = [float(v) for v in box]
+                group.bounding = [float(v) for v in op["bounding"]]
             applied.append(f"updated group #{group.id} {group.title!r}")
         elif kind == "remove_group":
             group = _find_group(wf, int(op["group_id"]))
@@ -2757,7 +2811,6 @@ def _apply_ops(
             for name, value in widgets.items():
                 inner.set_widget(new_node.id, name, value, object_info)
             wf.update_subgraph(definition_id, inner)
-            touched.add(new_node.id)
             applied.append(
                 f"added {class_type} as #{new_node.id} in definition {definition_id}"
             )
@@ -2866,7 +2919,6 @@ def _apply_ops(
                     )
             inner_wf.set_widget(inner_nid, input_name, value, object_info)
             wf.update_subgraph(def_id, inner_wf)
-            touched.add(inner_nid)
             applied.append(
                 f"set_widget_in_definition: set #{inner_nid}.{input_name} = {_clip(value)!r} in definition {def_id}{unused}"
             )
@@ -2935,7 +2987,8 @@ async def edit_workflow(
     """
     wf = _wf(workflow_id)
     object_info = await _object_info_for(
-        op.get("class_type") for op in (operations if isinstance(operations, list) else []) if isinstance(op, dict)
+        op["class_type"] for op in (operations if isinstance(operations, list) else [])
+        if isinstance(op, dict) and isinstance(op.get("class_type"), str)
     )
     if _unlisted_files(operations, object_info):
         object_info = await _object_info(refresh=True)  # a file downloaded since the cache was read

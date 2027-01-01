@@ -65,14 +65,19 @@ def metadata_digest(meta: dict[str, Any], max_tags: int = MAX_TRIGGER_TAGS) -> d
     return out
 
 
+def _aliases(schema: dict[str, Any]) -> list[str]:
+    return [a for a in schema.get("search_aliases") or [] if isinstance(a, str)]
+
+
 def search_nodes(
     object_info: dict[str, Any],
     query: str,
     category: str | None = None,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
-    """Case-insensitive substring search over class name, display name, description,
-    then a few nodes that offer the query as a word in a dropdown value
+    """Case-insensitive substring search over class name, display name, the node's own
+    search aliases ("ckpt" -> CheckpointLoaderSimple, marked ``matched_alias``),
+    description, then a few nodes that offer the query as a word in a dropdown value
     ("rtx" -> ImageResizeKJv2's nvidia_rtx_vsr), marked ``matched_choice``."""
     q = query.lower().strip()
     hits: list[tuple[int, dict[str, Any]]] = []
@@ -83,17 +88,22 @@ def search_nodes(
         display = schema.get("display_name", "") or ""
         description = schema.get("description", "") or ""
         haystacks = (class_type.lower(), display.lower(), description.lower())
+        alias = None
         if q:
             if q in haystacks[0]:
                 rank = 0
             elif q in haystacks[1]:
                 rank = 1
-            elif q in haystacks[2]:
+            elif (alias := next((a for a in _aliases(schema) if q in a.lower()), None)) is not None:
                 rank = 2
+            elif q in haystacks[2]:
+                rank = 3
             else:
                 continue
         else:
-            rank = 3
+            rank = 4
+        if schema.get("deprecated") and q != haystacks[0]:
+            rank = max(rank, 3)  # the editor's own search hides these
         hits.append(
             (
                 rank,
@@ -103,6 +113,8 @@ def search_nodes(
                     "description": description[:120],
                     "category": cat,
                     "output_node": bool(schema.get("output_node")),
+                    **({"matched_alias": alias} if alias else {}),
+                    **({"deprecated": True} if schema.get("deprecated") else {}),
                 },
             )
         )
@@ -113,13 +125,17 @@ def search_nodes(
         seen = {h["class_type"] for _, h in hits}
         for hit in search_nodes(object_info, "", category, limit=len(object_info)):
             schema = object_info[hit["class_type"]]
-            text = f"{hit['class_type']} {hit['display_name']} {schema.get('description') or ''}".lower()
+            text = " ".join(
+                (hit["class_type"], hit["display_name"], schema.get("description") or "", *_aliases(schema))
+            ).lower()
             if hit["class_type"] not in seen and (matched := sum(word in text for word in words)):
                 hits.append((10 - matched, hit))
     if q:
         hits += _choice_hits(object_info, q, category, {h["class_type"] for _, h in hits})
-    # core nodes ahead of pack nodes at equal rank
-    hits.sort(key=lambda pair: (pair[0], w.is_custom_node(pair[1]["class_type"], object_info), pair[1]["class_type"]))
+    # at equal rank: current nodes ahead of deprecated ones, core ahead of packs
+    hits.sort(key=lambda pair: (
+        pair[0], "deprecated" in pair[1], w.is_custom_node(pair[1]["class_type"], object_info), pair[1]["class_type"],
+    ))
     return [h for _, h in hits[:limit]]
 
 
@@ -313,6 +329,8 @@ def node_summary(
         "description": (schema.get("description") or "")[:300],
         "category": schema.get("category", ""),
         "output_node": bool(schema.get("output_node")),
+        **({"deprecated": "kept for old workflows; search_nodes lists current nodes first"}
+           if schema.get("deprecated") else {}),
         "input_count": len(inputs),
         "widget_count": widget_count,
         "inputs": inputs,

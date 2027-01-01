@@ -82,6 +82,14 @@ def _authoritative_combo(
     )
 
 
+def _editor_fills(class_type: str, spec: Any) -> bool:
+    """An empty option list that says nothing about the value: only the editor knows
+    the options (CustomCombo's own, LoadImageOutput's `remote` listing). Any other
+    empty list is a folder with no file in it, and ComfyUI rejects every value."""
+    opts = spec[1] if isinstance(spec, list | tuple) and len(spec) > 1 else None
+    return class_type == "CustomCombo" or (isinstance(opts, dict) and bool(opts.get("remote")))
+
+
 def _step_aligned(value: float, min_val: float, step: float) -> bool:
     """True if ``value`` sits on the widget's step grid. Accepts alignment to
     origin 0 OR to ``min``: a schema often sets ``min`` to a tiny epsilon (e.g.
@@ -238,7 +246,7 @@ def check_widget_value(
             "widget values (empty string is fine)"
         )
     choices = _combo_choices(spec)
-    if choices:
+    if choices is not None and (choices or not _editor_fills(class_type, spec)):
         if value in choices or _annotated_upload(spec, value):
             return None
         # A value absent from a non-authoritative combo (a third-party node that
@@ -247,6 +255,12 @@ def check_widget_value(
         # as a non-blocking warning; core enums and file lists stay strict.
         if not _authoritative_combo(class_type, choices, object_info, spec):
             return None
+        if not choices:
+            return (
+                f"'{input_name}' = {value!r} can't run here: this instance has no file to list for it. "
+                "Add the file first (the list is cached - validate_workflow refreshes it), or pass "
+                '"force": true to build the graph without it'
+            )
         close = _name_alikes(value, choices, 3)
         listing = (
             f"close matches: {close}" if close else f"e.g. {[str(c) for c in choices[:8]]}"
@@ -830,12 +844,12 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
             choices = _combo_choices(spec)
             if (
                 choices is not None
-                and choices
                 and value not in choices
+                and (choices or not _editor_fills(node.type, spec))
                 and not _annotated_upload(spec, value)
             ):
                 close = _name_alikes(value, choices, 1)
-                if not any(type(c) is type(value) for c in choices):
+                if choices and not any(type(c) is type(value) for c in choices):
                     # a number/boolean in a list of names is never a client-filled
                     # option: it is a value that belongs to another widget
                     mismatches.append(
@@ -879,13 +893,29 @@ def _validate_nodes(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str,
                             "invalid-combo-value",
                             f"{node.type} #{node.id}: '{name}' = {value!r} is not available "
                             + (f"- closest installed option: {close[0]!r}" if close else
-                               "- list options with get_node_info / list_models")
+                               "- list options with get_node_info / list_models" if choices else
+                               "- this instance has no file to list for it, so add the file")
                             + ("; upload_image puts a missing image in the input folder"
                                if re.search(r"\.(png|jpe?g|webp)$", str(value), re.IGNORECASE) else ""),
                             node.id,
                             input=name,
                             value=value,
                             suggestion=close[0] if close else None,
+                        )
+                    )
+                elif not choices and w.looks_like_file_combo([value]):
+                    # a pack's model loader with an empty folder - unless its own code
+                    # fills the list, which only ComfyUI can tell
+                    findings.append(
+                        _finding(
+                            "warning",
+                            "combo-value-unlisted",
+                            f"{node.type} #{node.id}: '{name}' = {value!r} looks missing - the node lists "
+                            "no files on this instance, and ComfyUI then rejects any value unless the pack "
+                            "checks it itself",
+                            node.id,
+                            input=name,
+                            value=value,
                         )
                     )
                 else:

@@ -105,7 +105,7 @@ def prune_sweep_sheets(root: Path) -> None:
     """Delete draftsman's own sweep sheets older than 30 days from the default
     sweeps dir (never a caller's save_dir) - nothing else ever removes them."""
     cutoff = time.time() - SWEEP_SHEET_MAX_AGE_S
-    for prefix in ("contact-", "crops-", "crop-guide-"):
+    for prefix in ("contact-", "frames-", "crops-", "crop-guide-"):
         for sheet in root.glob(f"{prefix}*.png"):
             with contextlib.suppress(OSError):
                 if sheet.stat().st_mtime < cutoff:
