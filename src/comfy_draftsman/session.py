@@ -32,6 +32,9 @@ class Session:
             raise KeyError(f"no workflow with id '{wf_id}'")
         return self._workflows[wf_id]
 
+    def replace(self, wf_id: str, wf: Workflow) -> None:
+        self._workflows[wf_id] = wf
+
     def title(self, wf_id: str) -> str:
         self.get(wf_id)
         return self._titles.get(wf_id, "untitled")

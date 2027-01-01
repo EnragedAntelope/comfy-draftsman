@@ -265,7 +265,9 @@ loader_nodes:                    # the model loader is UNETLoader unless `model`
 
 What a port can't do it puts in `flags`: a setting wired from another node (a link wins over
 the widget, so setting that would do nothing), a file that is not installed or has several
-candidates, and what was made for the old model (LoRA, ControlNet).
+candidates, a value outside the node's range (SDTurboScheduler's 10 steps), and what was made
+for the old model (LoRA, ControlNet). The server ports a copy, so an error leaves the workflow as
+it was.
 
 ## Talking to ComfyUI
 

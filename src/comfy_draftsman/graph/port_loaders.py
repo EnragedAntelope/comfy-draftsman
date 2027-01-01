@@ -228,10 +228,12 @@ class Target:
         wanted = self._patterns(patterns)
         if role in ("model", "checkpoint"):
             own = (self.guidance().get("detect") or {}).get("checkpoint_patterns") or []
-            # by the family a name belongs to, not by the pattern alone: 'flux' is in 'flux2'
+            # by the family a name belongs to, not by the pattern alone: 'flux' is in 'flux2'.
+            # An upscaler (pid_flux1_...) makes no image of its own, so it only replaces one
             found = [
                 f for f in offered
                 if knowledge._matches(f, [*own, *wanted]) and self.family_of(widget, f) in (self.family, None)
+                and "upscale" not in _tasks(f) - _tasks(old)
             ]
             rank = {f: next((i for i, p in enumerate(wanted) if _named(f, p)), len(wanted)) for f in found}
             # a file named after the family before one that is only in its folder (a fine-tune)
@@ -352,7 +354,10 @@ def plan(settings: Any, target: Target, flags: list[str]) -> Plan:
             made.swap[settings.origin(i)] = "clip"
     for i, users in vaes.items():
         owners = {m for m in models if users & decoded[m]}
-        direct = {flat.nodes[flat.links[k].target_id].type for k in flat.nodes[i].outputs[0].links if k in flat.links}
+        direct = {
+            flat.nodes[flat.links[k].target_id].type for k in flat.nodes[i].outputs[0].links
+            if k in flat.links and flat.links[k].target_id in flat.nodes
+        }
         sound = "audio" in flat.nodes[i].type.lower() or (direct and all("audio" in kind.lower() for kind in direct))
         if direct and not sound and (owners & changing or (changing and not owners)):
             made.swap[settings.origin(i)] = "vae"
@@ -636,7 +641,6 @@ class Swap:
                     for p in pairs
                 ]
                 _keep_pairs(inst, renamed)
-
 
     def _relabel(self, definition: str | None, index: int, was: str, now: str) -> None:
         """Show a handed over setting as ``now``, unless it has a name of somebody's own.

@@ -57,7 +57,12 @@
 - `port_workflow` picked wrong files: for FLUX.1 a FLUX.2 model, and any VAE whose name
   ends in "ae.safetensors", such as KolorsVAE. Files are now told apart by the family
   their name belongs to, and an edit model is replaced by an edit model where there is one.
+- `port_workflow` set values a node refuses, such as 30 steps on SDTurboScheduler, which
+  takes 10. It now leaves the value and names it. A port that fails changes nothing.
 - ACE-Step 1.5 sound models were taken for Stable Diffusion 1.5.
+- A new node takes no id that a leftover link still names. It was wired to that link, so a
+  loader could end up as a sampler's negative prompt.
+- A file with null in place of a node's widget values can be imported. It raised an error.
 - A setting that a subgraph loses is dropped from every subgraph node that showed it,
   nested ones included. The values after it used to move onto the wrong settings.
 - A seed inside a subgraph that its node does not expose, or holds no value for, advances
@@ -70,7 +75,8 @@
   the caller gave up on it, `manage_queue` listed it as somebody else's.
 - A node that blocks its own branch on purpose no longer ends the run as an error.
 - An edit with a null, a list or a number where an id, a title or widgets belong is
-  reported by operation. 65 such cases raised a Python error.
+  reported by operation. 65 such cases raised a Python error. So did an edit inside a
+  nested subgraph, which is still not supported.
 - Values of a node that gained a parameter in the middle of its list are matched by name
   on import even when no value differs, on subgraph nodes as well.
 - A leftover link into a subgraph's inner node no longer replaces the value of an input

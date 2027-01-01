@@ -42,6 +42,7 @@ from .port_loaders import (
     slots,
 )
 from .subgraph import flatten, holder
+from .validate import check_widget_value
 
 _SAMPLER_WIDGET_MAP = {
     "cfg": ("cfg",),
@@ -116,7 +117,7 @@ class _Settings:
         path = self.path(node_id)
         slot = node.input_by_name(name)
         link = self.flat.links.get(slot.link) if slot is not None and slot.link is not None else None
-        if link is not None:
+        if link is not None and link.origin_id in self.flat.nodes:
             source = self.flat.nodes[link.origin_id]
             held = source.widgets_values
             key = (self.origin(node_id), name, self.origin(source.id))  # once per shared definition
@@ -133,6 +134,13 @@ class _Settings:
         graph = self.levels[definition].graph
         old = target.widgets_values[at[1]] if at else graph.get_widget(target.id, name, object_info)
         if old == value and not added:
+            return True
+        sockets = {s.name for s in node.inputs}
+        problem = offered is None and check_widget_value(node.type, name, value, object_info, node.widgets_values, sockets)
+        if problem:  # a scheduler made for a few steps (SDTurboScheduler) takes no more
+            flag = f"{node.type} #{path}: {problem} - left at {old!r}"
+            if flag not in self.flags:
+                self.flags.append(flag)
             return True
         if at:
             target.widgets_values = [*target.widgets_values[: at[1]], value, *target.widgets_values[at[1] + 1:]]

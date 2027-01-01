@@ -402,7 +402,7 @@ class Workflow:
                 order=raw.get("order", 0),
                 flags=_as_dict(raw.get("flags")),
                 properties=_as_dict(raw.get("properties")),
-                widgets_values=raw.get("widgets_values", []),
+                widgets_values=[] if raw.get("widgets_values") is None else raw["widgets_values"],
                 extra=_kept(raw, _NODE_KEYS),
             )
             for i in raw.get("inputs", []) or []:
@@ -464,7 +464,9 @@ class Workflow:
                     flags=raw_group.get("flags", {}) or {},
                 )
             )
-        wf._next_node_id = max(wf.nodes, default=0) + 1
+        # past the ends of leftover links too: a new node with a deleted one's id would be wired to them
+        ends = (end for link in wf.links.values() for end in (link.origin_id, link.target_id) if isinstance(end, int))
+        wf._next_node_id = max([0, *wf.nodes, *ends]) + 1
         wf._next_link_id = max(wf.links, default=0) + 1
         wf.import_notes = wf._repair_link_slots()
         return wf

@@ -200,3 +200,15 @@ def test_old_video_frame_sheets_are_pruned_too(tmp_path):
     (tmp_path / "frames-2.png").write_bytes(b"x")
     prune_sweep_sheets(tmp_path)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["frames-2.png", "mine.png"]
+
+
+async def test_an_edit_inside_a_nested_subgraph_is_answered(wid):
+    """Not supported yet: the reply says so and that nothing changed, as for any other edit."""
+    wf = server._wf(wid)
+    wf.definitions = {"subgraphs": [
+        {"id": "outer", "name": "Outer", "inputs": [], "outputs": [], "links": [], "nodes": [{"id": 7, "type": "inner"}]},
+        {"id": "inner", "name": "Inner", "inputs": [], "outputs": [], "links": [], "nodes": []},
+    ]}
+    op = {"op": "remove_node_from_definition", "definition_id": "outer", "node_id": 7}
+    result = await server.edit_workflow(wid, [op])
+    assert result["applied"] == [] and "nested" in result["error"] and "nothing was changed" in result["note"]

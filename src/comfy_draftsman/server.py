@@ -2996,7 +2996,7 @@ async def edit_workflow(
         # dry run on a copy: a bad op anywhere rejects the whole batch, so refs
         # from earlier ops never land half-applied and stale on the retry
         _apply_ops(copy.deepcopy(wf), operations, object_info, applied, touched)
-    except (KeyError, ValueError) as e:
+    except (KeyError, ValueError, NotImplementedError) as e:  # the last: a nested definition
         unknown_id = isinstance(e, KeyError)
         missing_file = None if unknown_id else await _download_hint(_unlisted_files(operations, object_info))
         return {
@@ -3160,9 +3160,10 @@ async def port_workflow(workflow_id: str, target_family: str) -> dict[str, Any]:
     that's diagnose_workflow + resolve_missing_nodes. Returns changes + flags
     for anything that needs your judgment. Families: get_model_guidance /
     get_instance_info."""
-    wf = _wf(workflow_id)
+    wf = copy.deepcopy(_wf(workflow_id))  # a port that fails half way changes nothing
     report = port_engine(wf, target_family, await _object_info(refresh=True), _config().learned_dir)
     report["validate"] = _cap_findings(validate(wf, await _object_info()))
+    _session().replace(workflow_id, wf)
     _persist(workflow_id)
     return report
 

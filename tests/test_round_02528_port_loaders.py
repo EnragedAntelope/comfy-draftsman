@@ -577,3 +577,79 @@ def test_a_family_that_needs_more_files_points_to_its_notes(oi):
     wf, _ = _flux(oi)
     (flag,) = [f for f in port_workflow(wf, "ideogram4", oi)["flags"] if "no loader details" in f]
     assert "components" in flag and "record_learning" not in flag
+
+
+def test_a_setting_the_node_does_not_take_is_left_and_named(oi):
+    """SDTurboScheduler takes 1 to 10 steps; a port set it to 30, which ComfyUI refuses."""
+    oi = copy.deepcopy(oi)
+    oi["SDTurboScheduler"] = {
+        "input": {"required": {
+            "model": ["MODEL"],
+            "steps": ["INT", {"default": 1, "min": 1, "max": 10}],
+            "denoise": ["FLOAT", {"default": 1.0, "min": 0, "max": 1.0}],
+        }},
+        "output": ["SIGMAS"], "output_name": ["SIGMAS"], "category": "sampling/custom_sampling/schedulers",
+    }
+    wf, n = _flux(oi)
+    turbo = wf.add_node("SDTurboScheduler", object_info=oi)
+    wf.connect(n["model"], "MODEL", turbo.id, "model", oi)
+    flags = port_workflow(wf, "sdxl", oi)["flags"]
+    assert wf.get_widget(turbo.id, "steps", oi) == 1
+    assert [f for f in flags if f.startswith(f"SDTurboScheduler #{turbo.id}") and "[1, 10] - left at 1" in f]
+
+
+@pytest.mark.parametrize("damage", ["no values", "node gone", "source gone"])
+def test_a_damaged_file_is_ported_as_far_as_it_goes(oi, damage):
+    wf, n = _flux(oi)
+    ui = wf.to_ui()
+    by_id = {raw["id"]: raw for raw in ui["nodes"]}
+    gone = None
+    if damage == "no values":
+        by_id[n["model"]]["widgets_values"] = None
+    else:
+        link = next(ln for ln in ui["links"] if ln[1] == n["vae" if damage == "node gone" else "model"])
+        gone = link[3] if damage == "node gone" else link[1]
+        ui["nodes"] = [raw for raw in ui["nodes"] if raw["id"] != gone]
+    wf = Workflow.from_ui(ui)
+    report = port_workflow(wf, "z_image", oi)
+    assert report["changes"]
+    # a new loader must not take the id of the node that is gone: links to it are still there
+    assert gone not in wf.nodes
+
+
+async def test_a_port_that_fails_half_way_changes_nothing(oi, monkeypatch, tmp_path):
+    from comfy_draftsman.session import Session
+
+    wf, _ = _flux(oi)
+    store = Session(tmp_path)
+    workflow_id, before = store.create(wf), copy.deepcopy(wf.to_ui())
+
+    async def object_info(refresh=False):
+        return oi
+
+    def broken(draft, *_):
+        draft.nodes.clear()
+        raise RuntimeError("half way")
+
+    monkeypatch.setattr(server, "_session", lambda: store)
+    monkeypatch.setattr(server, "_object_info", object_info)
+    monkeypatch.setattr(server, "port_engine", broken)
+    with pytest.raises(RuntimeError):
+        await server.port_workflow(workflow_id, "z_image")
+    assert store.get(workflow_id).to_ui() == before
+
+
+def test_a_new_node_does_not_take_the_id_of_a_deleted_one_that_links_still_name():
+    """It would be wired to them: a text encoder loader as the negative prompt, say."""
+    wf = Workflow.from_ui({"nodes": [_node(1, "KSampler", [], [_socket("model", "MODEL", 5)])], "links": [[5, 9, 0, 1, 0, "MODEL"]]})
+    assert wf.add_node("UNETLoader").id == 10
+
+
+def test_an_upscaler_does_not_replace_the_main_model(oi):
+    """pid_flux1_... has FLUX in its name; alone in the folder it was taken for the model."""
+    oi = copy.deepcopy(oi)
+    oi["UNETLoader"]["input"]["required"]["unet_name"][0] = ["pid_flux1_1024_to_4096_4step_bf16.safetensors"]
+    wf, _ = _z_image(oi)
+    flags = port_workflow(wf, "flux", oi)["flags"]
+    assert _loads(wf, oi)["UNETLoader"]["unet_name"] == "z_image_turbo_bf16.safetensors"
+    assert any("no installed file matches" in f and "flux model file" in f for f in flags)
