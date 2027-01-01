@@ -230,35 +230,43 @@ def inner_values(
     return wanted
 
 
-def held_at(
+def holder(
     wf: Workflow, path: str, widget: str, seen: dict[str, tuple[Workflow, dict[int, dict[str, Any]]]] | None = None
-) -> tuple[int, str] | None:
-    """(node id, input name) of the top-level instance whose own value sets ``widget``
-    of the inner node at ``path`` ("56:52"); None when the value is the inner one.
-    Pass one ``seen`` dict to a series of calls: each instance is then read once."""
+) -> tuple[str, int, str] | None:
+    """(instance path, widgets_values position, input name) of the instance whose own
+    value sets ``widget`` of the inner node at ``path`` ("56:52"); None when the value is
+    the inner one. Pass one ``seen`` dict to a series of calls: each instance is then
+    read once."""
     defs = wf.subgraph_defs()
     seen = {} if seen is None else seen
-    top, *inside = (int(part) for part in path.split(":"))
-    inst: Any = wf.nodes.get(top)
+    prefix, *inside = path.split(":")
+    inst: Any = wf.nodes.get(int(prefix))
     given: dict[str, Any] = {}
-    prefix = str(top)
-    for inner_id in inside:
+    for inner_id in map(int, inside):
         if inst is None or inst.type not in defs:
             return None
         if prefix not in seen:
             sg = defs[inst.type]
             inner = Workflow.from_ui({"nodes": sg.get("nodes") or [], "links": sg.get("links") or []})
-            # inner_values, with each value of the top instance replaced by its input's name
-            own = inst.widgets_values if prefix == str(top) and isinstance(inst.widgets_values, list) else []
-            names = [
-                host.name if host is not None and value is not None else None
-                for host, value in zip(host_widgets(sg, defs, inst.properties), own, strict=False)
+            # inner_values, with each value replaced by where it is held
+            own = inst.widgets_values if isinstance(inst.widgets_values, list) else []
+            places = [
+                (prefix, i, host.name) if host is not None and value is not None else None
+                for i, (host, value) in enumerate(zip(host_widgets(sg, defs, inst.properties), own, strict=False))
             ]
-            seen[prefix] = inner, inner_values(sg, defs, replace(inst, widgets_values=names), given, inner)
+            seen[prefix] = inner, inner_values(sg, defs, replace(inst, widgets_values=places), given, inner)
         inner, values = seen[prefix]
         given, inst = values.get(inner_id, {}), inner.nodes.get(inner_id)
         prefix += f":{inner_id}"
-    return (top, str(given[widget])) if widget in given else None
+    return given.get(widget)
+
+
+def held_at(
+    wf: Workflow, path: str, widget: str, seen: dict[str, tuple[Workflow, dict[int, dict[str, Any]]]] | None = None
+) -> tuple[int, str] | None:
+    """(node id, input name) for ``set_widget``, when a top-level instance holds the value."""
+    at = holder(wf, path, widget, seen)
+    return (int(at[0]), at[2]) if at is not None and ":" not in at[0] else None
 
 
 def fill_holes(wf: Workflow, object_info: dict[str, Any]) -> list[str]:

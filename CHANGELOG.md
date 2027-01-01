@@ -25,6 +25,9 @@
   overrides, and names the edit that works; `force` writes it anyway.
 - A validation finding about a value the subgraph node holds names the `set_widget` call
   that fixes it, instead of the definition.
+- `port_workflow` flags what it can't port instead of skipping it or reporting a change
+  that does nothing: a setting wired from another node, and a separate model loader that
+  keeps its file.
 
 ### Fixed
 
@@ -36,6 +39,9 @@
   subgraph instead of a node, and values the editor set aside while converting an old file
   (`proxyWidgetErrorQuarantine`). The editor put the latter back at every load, which would
   have undone an edit made here.
+- `port_workflow` ports what is inside subgraphs, nested ones included. It changed
+  nothing there and did not say so. An exposed checkpoint setting becomes the new model's.
+- `port_workflow` leaves the checkpoint of a helper model (SAM3, pose) alone.
 - A seed inside a subgraph that its node does not expose, or holds no value for, advances
   between runs as in the browser. It never changed, so repeated runs gave the same image.
 - A subgraph setting saved as null is replaced with the value that runs, on import

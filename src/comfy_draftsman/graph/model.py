@@ -1297,7 +1297,11 @@ class Workflow:
         before = [h.name for h in host_widgets(definition, defs) if h]
         definition["nodes"] = ui["nodes"]
         definition["links"] = _definition_links(ui["links"], definition.get("links") or [])
-        # preserve existing name, inputs, outputs — do not overwrite
+        # preserve existing name, inputs, outputs — but not their references to removed links
+        present = {ln["id"] for ln in definition["links"] if isinstance(ln, dict)}
+        for slot in [*(definition.get("inputs") or []), *(definition.get("outputs") or [])]:
+            if isinstance(slot.get("linkIds"), list):
+                slot["linkIds"] = [lid for lid in slot["linkIds"] if lid in present]
         after = [h.name for h in host_widgets(definition, defs) if h]
         if before == after:
             return

@@ -222,6 +222,23 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
   provenance on each finding: the ids the `*_in_definition` edit ops take, or the
   `set_widget` call when the instance holds the value (`subgraph.held_at`).
 
+## Porting to another model family
+
+`graph/port.py` works in two stages, because a subgraph's nodes and its settings live in
+different places:
+
+1. **Nodes** are swapped in each graph: the top level and every definition in use
+   (`_Level`). Links keep their ids and only change origin, so a loader that feeds the
+   subgraph's own output stays connected. An exposed `ckpt_name` is handed to the new model
+   loader with a new label, unless it also names another kind of loader's file.
+2. **Settings** are decided on the flattened graph and written where the value that runs is
+   held (`subgraph.holder`): the node, the subgraph node that exposes it (also a nested
+   one), or the definition. Muted and bypassed subgraphs are opened too.
+
+What a port can't do it puts in `flags`: a setting wired from another node (a link wins over
+the widget, so setting that would do nothing), a separate loader that keeps its file, and a
+checkpoint whose model never reaches a sampler (SAM3, pose), which is left alone.
+
 ## Talking to ComfyUI
 
 `comfy/client.py` uses ComfyUI's own HTTP and websocket API, the one the browser uses;
