@@ -940,8 +940,10 @@ def roll_seed_controls(
     object_info: dict[str, Any],
     rng: random.Random | None = None,
     socket_names: set[str] | None = None,
+    skip: set[str] | None = None,
 ) -> tuple[Any, bool]:
-    """Mirror the frontend's ``control_after_generate`` re-roll for one node.
+    """Mirror the frontend's ``control_after_generate`` re-roll for one node, except
+    the widgets named in ``skip``.
 
     The backend /prompt endpoint runs whatever literal seed is submitted; only
     the browser bumps/randomizes the value between queues. So a headless run
@@ -962,7 +964,7 @@ def roll_seed_controls(
             continue
         seed_name = ctrl_name[: -len(CONTROL_SUFFIX)]
         ci, si = index.get(ctrl_name), index.get(seed_name)
-        if ci is None or si is None or ci >= len(values) or si >= len(values):
+        if ci is None or si is None or ci >= len(values) or si >= len(values) or (skip and seed_name in skip):
             continue
         mode = values[ci]
         if mode not in ("randomize", "increment", "decrement"):

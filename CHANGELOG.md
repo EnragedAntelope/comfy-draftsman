@@ -34,6 +34,10 @@
   subgraph instead of a node, and values the editor set aside while converting an old file
   (`proxyWidgetErrorQuarantine`). The editor put the latter back at every load, which would
   have undone an edit made here.
+- A seed inside a subgraph that its node does not expose, or holds no value for, advances
+  between runs as in the browser. It never changed, so repeated runs gave the same image.
+- A subgraph setting saved as null is replaced with the value that runs, on import
+  (`empty_values_filled`) and after an edit. The editor would show it empty.
 - A missing model is reported when nothing of its kind is installed. An empty list passed
   validation, and ComfyUI then refused the run.
 - A run is known to be draftsman's from the moment it is sent. Until it finished, or if

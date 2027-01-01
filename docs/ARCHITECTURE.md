@@ -205,13 +205,16 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 
   One input can feed several inner widgets, and a value can pass into a nested
   instance. `null` means "not set here": the inner value holds.
+  The editor shows a saved `null` as empty instead, so `fill_holes` replaces one with the
+  inner value on import and after a definition edit.
 - `_expand` writes those values into a **copy** of the inner node's list. The list is the
   definition's, shared by every instance.
 - `set_widget` on an instance sets a value it holds. `set_widget_in_definition` refuses
   one that every instance overrides, since no run would see it. A definition edit that
   drops an exposed setting realigns the instances by name (`model.update_subgraph`).
-- Not mirrored: a seed inside a subgraph that is *not* exposed does not re-roll between
-  runs, as it does in the browser.
+- Seeds roll where their value is held (`model._roll_subgraph_seeds`): on the instance, on
+  a nested instance, or in the definition when no instance holds one. As in the browser, a
+  definition rolls once however many instances share it, and a linked seed stays.
 - Flattened node ids follow the frontend's `instanceId:innerId` convention in
   provenance/reporting; nesting recurses (depth-capped).
 - `validate()` flattens first, so inner nodes get full checks with subgraph

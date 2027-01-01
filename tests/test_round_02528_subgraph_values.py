@@ -11,7 +11,7 @@ import pytest
 
 from comfy_draftsman import server
 from comfy_draftsman.graph.model import Workflow
-from comfy_draftsman.graph.subgraph import host_widgets
+from comfy_draftsman.graph.subgraph import fill_holes, host_widgets
 from comfy_draftsman.graph.validate import validate
 
 OUTER, INNER = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
@@ -292,6 +292,99 @@ def test_the_instance_seed_rolls_by_the_inner_control(oi):
         {"name": "", "type": "*", "links": [40]}]}], links=[[40, 5, 0, 1, 0, "INT"]])
     linked.apply_seed_control(oi)
     assert linked.nodes[1].widgets_values[0] == 777  # fed by a link, so the browser leaves it
+
+
+def _counting(**extra):
+    """The definition with its seed on increment, so a roll is exactly +1."""
+    sg = _definition() | extra
+    sg["nodes"][0]["widgets_values"][1] = "increment"
+    return sg
+
+
+def _hidden_seed():
+    """... and the seed not exposed: it has a value only inside the definition."""
+    sg = _counting()
+    sg["inputs"], sg["links"] = sg["inputs"][1:], [
+        _link(16, 3, 0, -20, 0, "LATENT"), _link(30, -10, 0, 3, 3, "LATENT"), _link(32, -10, 1, 3, 5)]
+    sg["nodes"][0]["inputs"][4]["link"] = None
+    return sg
+
+
+def test_a_seed_inside_a_subgraph_rolls_once_for_all_its_instances(oi):
+    sg = _hidden_seed()
+    sg["nodes"][0]["widgets_values_named"] = {"seed": 42}  # the editor would restore it from here
+    wf = _wf(_instance(1, (9,)), _instance(2, (8,)), definitions=[sg])
+    changes: list[str] = []
+    for want in (43, 44):
+        assert wf.apply_seed_control(oi, changes)
+        assert [_sampler(wf, oi, n)["seed"] for n in (0, 1)] == [want, want]
+    assert changes == ["#1:3 seed: 42 -> 43", "#1:3 seed: 43 -> 44"]
+    saved = wf.to_ui()["definitions"]["subgraphs"][0]["nodes"][0]
+    assert saved["widgets_values"][0] == 44 and "widgets_values_named" not in saved
+
+
+def test_an_exposed_seed_rolls_where_its_value_is_held(oi):
+    held, bare = _wf(definitions=[_counting()]), _wf(_instance(values=()), definitions=[_counting()])
+    for wf in (held, bare):
+        assert wf.apply_seed_control(oi)
+    inner = lambda wf: wf.subgraph_defs()[OUTER]["nodes"][0]["widgets_values"][0]  # noqa: E731
+    assert (held.nodes[1].widgets_values[0], inner(held)) == (778, 42)
+    assert (bare.nodes[1].widgets_values, inner(bare)) == ([], 43)
+    # one instance has its own seed, the other runs the inner one: both advance
+    both = _wf(_instance(1), _instance(2, ()), definitions=[_counting()])
+    both.apply_seed_control(oi)
+    assert [_sampler(both, oi, n)["seed"] for n in (0, 1)] == [778, 43]
+
+
+def test_seeds_that_do_not_run_or_are_fed_by_a_link_stay(oi):
+    source = {"id": 5, "type": "Reroute", "outputs": [{"name": "", "type": "*", "links": [40]}]}
+    fed = _wf(_instance(values=(), inputs=[_widget("seed", "INT", 40)]), nodes=[source],
+              links=[[40, 5, 0, 1, 0, "INT"]], definitions=[_counting()])
+    assert not fed.apply_seed_control(oi)
+    inside = _hidden_seed()
+    inside["nodes"].append({"id": 8, "type": "Reroute", "inputs": [], "outputs": [{"name": "", "type": "*", "links": [34]}]})
+    inside["nodes"][0]["inputs"][4]["link"] = 34
+    inside["links"].append(_link(34, 8, 0, 3, 4))
+    assert not _wf(_instance(values=(9,)), definitions=[inside]).apply_seed_control(oi)
+    assert not _wf(_instance(mode=2), definitions=[_hidden_seed()]).apply_seed_control(oi)
+
+
+def test_a_primitive_inside_a_subgraph_rolls(oi):
+    sg = _hidden_seed()
+    sg["nodes"].append({"id": 8, "type": "PrimitiveNode", "widgets_values": [500, "increment"], "inputs": [],
+                        "outputs": [{"name": "INT", "type": "INT", "links": [34]}]})
+    sg["nodes"][0]["inputs"][4]["link"] = 34
+    sg["links"].append(_link(34, 8, 0, 3, 4))
+    wf = _wf(_instance(values=(9,)), definitions=[sg])
+    changes: list[str] = []
+    assert wf.apply_seed_control(oi, changes) and changes == ["#1:8 value: 500 -> 501"]
+    assert _sampler(wf, oi)["seed"] == 501
+
+
+@pytest.mark.parametrize("values, seed", [((777, 9), 778), ((), 43)])
+def test_seeds_of_a_nested_instance_roll(oi, values, seed):
+    wrap = {"id": OUTER, "name": "Wrap", "inputs": [], "outputs": [], "links": [],
+            "nodes": [_instance(7, values, type=INNER)]}
+    wf = _wf(_instance(values=()), definitions=[wrap, _counting(id=INNER)])
+    changes: list[str] = []
+    assert wf.apply_seed_control(oi, changes)
+    assert changes[0].startswith("#1:7 seed" if values else "#1:7:3 seed")
+    assert _sampler(Workflow.from_ui(wf.to_ui()), oi)["seed"] == seed
+
+
+def test_a_null_is_saved_as_the_value_that_runs(oi):
+    """The editor opens a null setting empty, though draftsman ran the inner value."""
+    wf = _wf(_instance(values=(None, 9)))
+    assert fill_holes(wf, oi) == ["#1 seed: '42'"]
+    assert wf.nodes[1].widgets_values == [42, 9]
+    assert fill_holes(wf, oi) == []
+
+
+def test_a_definition_edit_never_leaves_a_null_on_an_instance(oi):
+    wf = _wf(_instance(properties=_set_aside(), values=()))  # steps set aside, no seed saved
+    assert wf.nodes[1].widgets_values == [None, 11]
+    _edit(wf, oi, {"op": "set_widget_in_definition", "definition_id": OUTER, "node_id": 3, "input": "cfg", "value": 3.0})
+    assert wf.nodes[1].widgets_values == [42, 11]
 
 
 def test_import_settles_instance_values_by_name(oi):

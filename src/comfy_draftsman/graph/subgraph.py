@@ -167,6 +167,75 @@ def take_quarantined(
     return {**properties, "proxyWidgetErrorQuarantine": kept}, values
 
 
+def inner_values(
+    sg: dict[str, Any], defs: dict[str, dict[str, Any]], inst: Any, given: dict[str, Any], inner: Workflow
+) -> dict[int, dict[str, Any]]:
+    """{inner node id: {widget: value}} that instance ``inst`` sets inside ``sg``, with
+    ``given`` ({input name: value}, from an outer instance) winning over its own."""
+    layout = host_widgets(sg, defs, inst.properties)
+    own = inst.widgets_values if isinstance(inst.widgets_values, list) else []
+    targets = input_targets(sg)
+    index = {str(b.get("name")): k for k, b in enumerate(sg.get("inputs") or [])}
+    wanted: dict[int, dict[str, Any]] = {}
+
+    def key_of(target: tuple[Any, int]) -> tuple[Any, str | None]:
+        node = inner.nodes.get(target[0])
+        slot = node.inputs[target[1]] if node is not None and target[1] < len(node.inputs) else None
+        return target[0], (slot.widget_name or slot.name) if slot is not None else None
+
+    def put(k: int, value: Any) -> None:
+        for inner_id, key in map(key_of, targets.get(k, [])):  # one input can feed several
+            if key is not None:
+                wanted.setdefault(inner_id, {})[key] = value
+
+    for pos, host in enumerate(layout):
+        if host is None:
+            continue
+        outer = next((n for n in (host.name, host.node_widget) if n in given), None)
+        value = given[outer] if outer is not None else own[pos] if pos < len(own) else None
+        if value is None:  # no value here (a null is a hole): the inner node's own one holds
+            continue
+        wanted.setdefault(host.inner_id, {})[host.widget] = value
+        if inst.properties.get("proxyWidgets"):  # names a widget: the input wired to it, if any
+            feeds_it = next((k for k, t in targets.items() if (host.inner_id, host.widget) in map(key_of, t)), -1)
+        else:
+            feeds_it = index.get(host.name, -1)
+        put(feeds_it, value)
+    for name, value in given.items():
+        put(index.get(name, -1), value)
+    return wanted
+
+
+def fill_holes(wf: Workflow, object_info: dict[str, Any]) -> list[str]:
+    """Give every null on a subgraph instance the inner value that runs in its place.
+    The editor reads a null as an empty setting, so a saved one would blank it there.
+    Returns one "#id name: value" per position filled."""
+    defs = wf.subgraph_defs()
+    filled: list[str] = []
+    saved: Any
+    places: list[tuple[str, Any, Any, Any]] = [
+        (f"#{n.id}", n.type, n.properties, n.widgets_values) for n in wf.nodes.values()
+    ]
+    for sg in defs.values():
+        places += [
+            (f"#{raw.get('id')} in {sg.get('name')!r}", raw.get("type"), raw.get("properties"), raw.get("widgets_values"))
+            for raw in sg.get("nodes") or [] if isinstance(raw, dict)
+        ]
+    for label, kind, properties, values in places:
+        if kind not in defs or not isinstance(values, list) or None not in values:
+            continue
+        for i, host in enumerate(host_widgets(defs[kind], defs, properties)[: len(values)]):
+            if host is None or values[i] is not None or host.node.get("type") not in object_info:
+                continue
+            sockets = {str(slot.get("name")) for slot in host.node.get("inputs") or []}
+            saved = host.node.get("widgets_values")
+            named = w.widgets_to_named(str(host.node["type"]), saved, object_info, sockets)
+            if (value := named.get(host.node_widget)) is not None:
+                values[i] = value
+                filled.append(f"{label} {host.name}: {str(value)[:60]!r}")
+    return filled
+
+
 def _set_inner(node: Any, wanted: dict[str, Any], object_info: dict[str, Any]) -> None:
     """Put instance values into an inner node's own widgets."""
     # instance context, same as model.set_widget: without it a custom
@@ -283,38 +352,7 @@ def _expand(
     )
 
     # the instance's own values, plus what an outer instance passes down to it
-    layout = host_widgets(sg, defs, inst.properties)
-    own = inst.widgets_values if isinstance(inst.widgets_values, list) else []
-    given = passed.pop(inst.id, {})
-    targets = input_targets(sg)
-    index = {str(b.get("name")): k for k, b in enumerate(sg.get("inputs") or [])}
-    wanted: dict[int, dict[str, Any]] = {}
-
-    def key_of(target: tuple[Any, int]) -> tuple[Any, str | None]:
-        node = inner.nodes.get(target[0])
-        slot = node.inputs[target[1]] if node is not None and target[1] < len(node.inputs) else None
-        return target[0], (slot.widget_name or slot.name) if slot is not None else None
-
-    def put(k: int, value: Any) -> None:
-        for inner_id, key in map(key_of, targets.get(k, [])):  # one input can feed several
-            if key is not None:
-                wanted.setdefault(inner_id, {})[key] = value
-
-    for pos, host in enumerate(layout):
-        if host is None:
-            continue
-        outer = next((n for n in (host.name, host.node_widget) if n in given), None)
-        value = given[outer] if outer is not None else own[pos] if pos < len(own) else None
-        if value is None:  # no value here (a null is a hole): the inner node's own one holds
-            continue
-        wanted.setdefault(host.inner_id, {})[host.widget] = value
-        if inst.properties.get("proxyWidgets"):  # names a widget: the input wired to it, if any
-            feeds_it = next((k for k, t in targets.items() if (host.inner_id, host.widget) in map(key_of, t)), -1)
-        else:
-            feeds_it = index.get(host.name, -1)
-        put(feeds_it, value)
-    for name_in, value in given.items():
-        put(index.get(name_in, -1), value)
+    wanted = inner_values(sg, defs, inst, passed.pop(inst.id, {}), inner)
     for inner_id, values in wanted.items():
         node = inner.nodes.get(inner_id)
         if node is not None and node.type in object_info:

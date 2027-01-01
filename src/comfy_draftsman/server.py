@@ -51,7 +51,7 @@ from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
-from .graph.subgraph import HostWidget, flatten, host_widgets, input_targets
+from .graph.subgraph import HostWidget, fill_holes, flatten, host_widgets, input_targets
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
@@ -1895,6 +1895,7 @@ async def import_workflow(
         object_info = await _object_info_for(
             n.type for n in wf.nodes.values() if n.type not in wf.subgraph_defs())
     realigned, conflicts = _settle_named_values(data, wf, object_info)
+    filled = fill_holes(wf, object_info)
     moved = _resolve_subfolder_files(wf, object_info)
     workflow_id = _session().create(wf, title=title or "imported")
     _persist(workflow_id)
@@ -1914,6 +1915,12 @@ async def import_workflow(
             "either something edited the file outside it, or the node's parameters changed since "
             "the save. Draftsman runs and saves the 'here' value; set_widget any that should be "
             "the browser's"
+        )
+    if filled:
+        summary["empty_values_filled"] = filled[:_FINDINGS_CAP]
+        summary["empty_values_note"] = (
+            "these subgraph settings were saved as null, which the editor shows as empty; draftsman "
+            "runs and saves the subgraph's own value instead. set_widget any that should be empty"
         )
     if moved:
         summary["model_paths_resolved"] = moved[:_FINDINGS_CAP]
@@ -2928,6 +2935,7 @@ def _apply_ops(
             applied.append(
                 f"set_widget_in_definition: set #{inner_nid}.{input_name} = {_clip(value)!r} in definition {def_id}{unused}"
             )
+    fill_holes(wf, object_info)  # a definition edit can expose a setting its instances lack
 
 
 _MODEL_FILE_RE = re.compile(r"\.(safetensors|ckpt|sft|gguf|pt|pth|bin)$", re.IGNORECASE)
