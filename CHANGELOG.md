@@ -23,6 +23,8 @@
   asks only about the jobs it was told to stop.
 - `set_widget_in_definition` refuses a value that every instance of the subgraph
   overrides, and names the edit that works; `force` writes it anyway.
+- A validation finding about a value the subgraph node holds names the `set_widget` call
+  that fixes it, instead of the definition.
 
 ### Fixed
 

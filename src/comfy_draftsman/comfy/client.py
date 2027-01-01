@@ -119,6 +119,7 @@ class ComfyClient:
         return body.get("server_boot_id") if isinstance(body, dict) else None
 
     async def get_object_info(self, refresh: bool = False) -> dict[str, Any]:
+        boot = None
         if (
             self._object_info is not None and not refresh
             and self._boot_id and time.monotonic() - self._boot_checked > _BOOT_CHECK_S
@@ -127,9 +128,11 @@ class ComfyClient:
             boot = await self._server_boot()
             refresh = boot is not None and boot != self._boot_id
         if self._object_info is None or refresh:
+            # the id before the schemas: a restart between the two then shows at the next check
+            boot = boot or await self._server_boot()
             self._object_info = await self._get_json("/object_info")
             self.object_info_at = time.monotonic()
-            self._boot_id = await self._server_boot()
+            self._boot_id = boot
         return self._object_info
 
     async def get_node_schemas(self, class_types: list[str]) -> dict[str, Any]:

@@ -204,7 +204,8 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
     into place (`take_quarantined`); left in, it would undo an edit.
 
   One input can feed several inner widgets, and a value can pass into a nested
-  instance. `null` means "not set here": the inner value holds.
+  instance, whose input is matched by its own name before its inner widget's (two prompts
+  are both called `text` inside). `null` means "not set here": the inner value holds.
   The editor shows a saved `null` as empty instead, so `fill_holes` replaces one with the
   inner value on import and after a definition edit.
 - `_expand` writes those values into a **copy** of the inner node's list. The list is the
@@ -218,7 +219,8 @@ them, so draftsman mirrors that expansion in `graph/subgraph.py`:
 - Flattened node ids follow the frontend's `instanceId:innerId` convention in
   provenance/reporting; nesting recurses (depth-capped).
 - `validate()` flattens first, so inner nodes get full checks with subgraph
-  provenance on each finding, including the ids the `*_in_definition` edit ops take.
+  provenance on each finding: the ids the `*_in_definition` edit ops take, or the
+  `set_widget` call when the instance holds the value (`subgraph.held_at`).
 
 ## Talking to ComfyUI
 

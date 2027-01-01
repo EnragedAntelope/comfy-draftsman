@@ -26,7 +26,7 @@ e.g. 01_get_started_text_to_image):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from . import widgets as w
@@ -69,15 +69,30 @@ def input_targets(sg: dict[str, Any]) -> dict[int, list[tuple[Any, int]]]:
     return {k: [(tid, tslot) for _, tid, tslot in targets] for k, targets in found.items()}
 
 
+def host_position(layout: list[HostWidget | None], name: str) -> int | None:
+    """The position ``name`` means: the input called that, else the first whose inner
+    widget is (an older file names the widget). Two inputs can feed widgets of one name."""
+    for attr in ("name", "node_widget"):
+        for i, host in enumerate(layout):
+            if host is not None and getattr(host, attr) == name:
+                return i
+    return None
+
+
+_Layouts = dict[int, "list[HostWidget | None]"]  # by inner node: each nested one is read once
+
+
 def _holder(
-    node: dict[str, Any] | None, name: str, defs: dict[str, dict[str, Any]], depth: int
+    node: dict[str, Any] | None, name: str, defs: dict[str, dict[str, Any]], depth: int, nested: _Layouts
 ) -> tuple[dict[str, Any] | None, str]:
     """The node that holds widget ``name`` of ``node``: itself, or a node further in
     when ``node`` is an instance. (None, name) when nothing holds it."""
     if node is None or node.get("type") not in defs:
         return node, name
-    nested = host_widgets(defs[node["type"]], defs, node.get("properties"), depth + 1)
-    hit = next((h for h in nested if h is not None and name in (h.name, h.node_widget)), None)
+    if id(node) not in nested:
+        nested[id(node)] = host_widgets(defs[node["type"]], defs, node.get("properties"), depth + 1)
+    pos = host_position(nested[id(node)], name)
+    hit = nested[id(node)][pos] if pos is not None else None
     return (hit.node, hit.node_widget) if hit else (None, name)
 
 
@@ -91,7 +106,8 @@ def host_widgets(
     position that sets nothing any more (its inner node is gone)."""
     if depth > MAX_DEPTH:
         return []
-    inputs = _input_widgets(sg, defs, depth)
+    nested: _Layouts = {}
+    inputs = _input_widgets(sg, defs, depth, nested)
     proxies = properties.get("proxyWidgets") if isinstance(properties, dict) else None
     if not proxies:
         return list(inputs)
@@ -104,13 +120,15 @@ def host_widgets(
             if owner == "-1":  # the boundary input of that name, not a node
                 hit = next((h for h in inputs if h.name == name), None)
             elif owner.isdigit():
-                node, widget = _holder(inner.get(owner), name, defs, depth)
+                node, widget = _holder(inner.get(owner), name, defs, depth, nested)
                 hit = HostWidget(name, int(owner), name, node, widget) if node is not None else None
         layout.append(hit)
     return layout
 
 
-def _input_widgets(sg: dict[str, Any], defs: dict[str, dict[str, Any]], depth: int) -> list[HostWidget]:
+def _input_widgets(
+    sg: dict[str, Any], defs: dict[str, dict[str, Any]], depth: int, nested: _Layouts
+) -> list[HostWidget]:
     """The boundary inputs that stand for an inner widget, in definition input order."""
     inner = {str(n["id"]): n for n in sg.get("nodes") or [] if isinstance(n, dict) and "id" in n}
     layout: list[HostWidget] = []
@@ -123,7 +141,7 @@ def _input_widgets(sg: dict[str, Any], defs: dict[str, dict[str, Any]], depth: i
                 continue
             if raw.get("type") in defs:
                 name = str(slots[slot].get("name"))
-                node, widget = _holder(raw, name, defs, depth)
+                node, widget = _holder(raw, name, defs, depth, nested)
                 if node is None:
                     continue
             elif slots[slot].get("widget"):
@@ -154,7 +172,7 @@ def take_quarantined(
     for entry in entries:
         origin = entry.get("originalEntry") if isinstance(entry, dict) else None
         if isinstance(origin, list) and len(origin) >= 2 and str(origin[0]) == "-1" and (
-            origin[1] in at and entry.get("hostValue") is not None
+            isinstance(origin[1], str) and origin[1] in at and entry.get("hostValue") is not None
         ):
             held.setdefault(origin[1], entry["hostValue"])
             entry = {k: v for k, v in entry.items() if k != "hostValue"}
@@ -188,11 +206,17 @@ def inner_values(
             if key is not None:
                 wanted.setdefault(inner_id, {})[key] = value
 
+    outer: dict[int, Any] = {}
+    for name, value in given.items():
+        at = host_position(layout, name)
+        host = layout[at] if at is not None else None
+        # an input of that name that holds no widget is not a stand-in for some inner one
+        if at is not None and host is not None and (host.name == name or name not in index):
+            outer[at] = value
     for pos, host in enumerate(layout):
         if host is None:
             continue
-        outer = next((n for n in (host.name, host.node_widget) if n in given), None)
-        value = given[outer] if outer is not None else own[pos] if pos < len(own) else None
+        value = outer[pos] if pos in outer else own[pos] if pos < len(own) else None
         if value is None:  # no value here (a null is a hole): the inner node's own one holds
             continue
         wanted.setdefault(host.inner_id, {})[host.widget] = value
@@ -204,6 +228,37 @@ def inner_values(
     for name, value in given.items():
         put(index.get(name, -1), value)
     return wanted
+
+
+def held_at(
+    wf: Workflow, path: str, widget: str, seen: dict[str, tuple[Workflow, dict[int, dict[str, Any]]]] | None = None
+) -> tuple[int, str] | None:
+    """(node id, input name) of the top-level instance whose own value sets ``widget``
+    of the inner node at ``path`` ("56:52"); None when the value is the inner one.
+    Pass one ``seen`` dict to a series of calls: each instance is then read once."""
+    defs = wf.subgraph_defs()
+    seen = {} if seen is None else seen
+    top, *inside = (int(part) for part in path.split(":"))
+    inst: Any = wf.nodes.get(top)
+    given: dict[str, Any] = {}
+    prefix = str(top)
+    for inner_id in inside:
+        if inst is None or inst.type not in defs:
+            return None
+        if prefix not in seen:
+            sg = defs[inst.type]
+            inner = Workflow.from_ui({"nodes": sg.get("nodes") or [], "links": sg.get("links") or []})
+            # inner_values, with each value of the top instance replaced by its input's name
+            own = inst.widgets_values if prefix == str(top) and isinstance(inst.widgets_values, list) else []
+            names = [
+                host.name if host is not None and value is not None else None
+                for host, value in zip(host_widgets(sg, defs, inst.properties), own, strict=False)
+            ]
+            seen[prefix] = inner, inner_values(sg, defs, replace(inst, widgets_values=names), given, inner)
+        inner, values = seen[prefix]
+        given, inst = values.get(inner_id, {}), inner.nodes.get(inner_id)
+        prefix += f":{inner_id}"
+    return (top, str(given[widget])) if widget in given else None
 
 
 def fill_holes(wf: Workflow, object_info: dict[str, Any]) -> list[str]:

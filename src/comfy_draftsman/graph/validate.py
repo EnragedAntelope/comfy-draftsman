@@ -560,7 +560,7 @@ def _link_type_findings(
 def validate(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
     """Validate a workflow; subgraph instances are flattened first so inner
     nodes get the same checks, with findings carrying subgraph provenance."""
-    from .subgraph import flatten, has_subgraph_instances
+    from .subgraph import flatten, has_subgraph_instances, held_at
 
     if not has_subgraph_instances(wf):
         return _validate_nodes(wf, object_info)
@@ -596,6 +596,7 @@ def validate(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
         origin = provenance.get(int(match.group(1)))
         return f"#{origin['path']}" if origin else match.group(0)
 
+    seen: dict[str, Any] = {}
     for f in findings:
         f["message"] = re.sub(r"#(\d+)\b", saved_id, f["message"])
         origin = provenance.get(f.get("node_id", -1))
@@ -608,7 +609,11 @@ def validate(wf: Workflow, object_info: dict[str, Any]) -> list[dict[str, Any]]:
             # hand-rebuild of a 14-node graph to fix one wrong model path. Only
             # a nested/unparseable definition earns "rebuild flat" (see
             # subgraph.flatten's `editable`).
-            if origin.get("editable"):
+            held = held_at(wf, origin["path"], f["input"], seen) if f.get("input") else None
+            if held is not None:
+                # its value is not in the definition: a definition-scoped op can't fix it
+                f["message"] += f" [set on subgraph node #{held[0]}: set_widget node_id={held[0]}, input={held[1]!r}]"
+            elif origin.get("editable"):
                 # the two ids an edit_workflow *_in_definition op needs. Kept as
                 # structured fields, not prose: the how-to sentence belongs once
                 # per result (server._subgraph_edit_hint), not on every finding.

@@ -279,6 +279,46 @@ def test_removing_an_inner_node_keeps_the_other_values_in_place(oi):
     assert _sampler(wf, oi)["steps"] == 9
 
 
+def _encoder(nid, link, out):
+    return {"id": nid, "type": "CLIPTextEncode", "widgets_values": [f"inner {nid}"],
+            "inputs": [{"name": "clip", "type": "CLIP", "link": None}, _widget("text", "STRING", link)],
+            "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [out]}]}
+
+
+@pytest.mark.parametrize("names, slot, want", [
+    (("text", "text_1"), 0, ["OUTER", "nested B"]),
+    (("text", "text_1"), 1, ["nested A", "OUTER"]),
+    (("prompt", "text"), 1, ["nested A", "OUTER"]),
+])
+def test_an_outer_value_reaches_only_the_nested_input_it_feeds(oi, names, slot, want):
+    """Both inner widgets are called text, as in most image workflows: a positive and a
+    negative prompt. Matching on that name gave both the outer one's value."""
+    deep = {"id": INNER, "name": "Two", "outputs": [],
+            "inputs": [{"name": n, "type": "STRING", "linkIds": [i + 1]} for i, n in enumerate(names)],
+            "nodes": [_encoder(1, 1, 3), _encoder(2, 2, 4)],
+            "links": [_link(1, -10, 0, 1, 1, "STRING"), _link(2, -10, 1, 2, 1, "STRING")]}
+    nested = _instance(7, ("nested A", "nested B"), type=INNER,
+                       inputs=[_widget(n, "STRING", 1 if i == slot else None) for i, n in enumerate(names)])
+    wrap = {"id": OUTER, "name": "Out", "inputs": [{"name": "text", "type": "STRING", "linkIds": [1]}], "outputs": [],
+            "nodes": [nested], "links": [_link(1, -10, 0, 7, slot, "STRING")]}
+    api = _wf(_instance(values=("OUTER",)), definitions=[wrap, deep]).to_api(oi)
+    assert [e["inputs"]["text"] for e in api.values()] == want
+
+
+def test_deep_nesting_reads_each_layout_once():
+    """Read once per input instead, six levels of 20 inputs are 64 million reads."""
+    ids = [f"{i:08d}-bbbb-4ccc-8ddd-eeeeeeeeeeee" for i in range(7)]
+    links = [_link(n + 1, -10, n, 1, n, "STRING") for n in range(20)]
+    defs = {
+        sg_id: {"id": sg_id, "inputs": [{"name": f"t{n}", "linkIds": [n + 1]} for n in range(20)], "links": links,
+                "nodes": [{"id": 1, "type": inner, "inputs": [_widget(f"t{n}", "STRING", n + 1) for n in range(20)]}]}
+        for sg_id, inner in zip(ids, [*ids[1:], "AnyNode"], strict=True)
+    }
+    layout = host_widgets(defs[ids[0]], defs)
+    assert [h.name for h in layout if h] == [f"t{n}" for n in range(20)]
+    assert layout[0] and layout[0].node["type"] == "AnyNode"
+
+
 # --- seeds, import, reporting ------------------------------------------------
 
 
@@ -412,10 +452,31 @@ def test_a_parameter_added_mid_list_realigns_by_name():
     assert wf.nodes[1].widgets_values == [30, "auto", "none"]
 
 
-def test_validate_reads_the_value_that_runs(oi):
+def test_validate_reads_the_value_that_runs_and_names_where_it_is_set(oi):
     assert not any(f.get("input") == "steps" for f in validate(_wf(), oi))
-    bad = validate(_wf(_instance(values=(777, "many"))), oi)
-    assert any(f.get("input") == "steps" and f["level"] == "error" for f in bad)
+    bad = [f for f in validate(_wf(_instance(values=(777, "many"))), oi) if f.get("input") == "steps"]
+    assert [f["level"] for f in bad] == ["error"]
+    # set_widget_in_definition would be refused, so the finding must not point there
+    assert "set_widget node_id=1, input='steps'" in bad[0]["message"] and "definition_id" not in bad[0]
+    # the same widget without a value on the instance is fixed in the definition
+    sg = _definition()
+    sg["nodes"][0]["widgets_values"][2] = "many"
+    inner = [f for f in validate(_wf(_instance(values=(777,)), definitions=[sg]), oi) if f.get("input") == "steps"]
+    assert inner[0]["definition_id"] == OUTER and "editable in place" in inner[0]["message"]
+
+
+def test_a_definition_write_no_run_would_see_is_refused_for_every_widget_fed(oi):
+    sg = _definition()
+    second = copy.deepcopy(sg["nodes"][0]) | {"id": 4}
+    second["inputs"] = [dict(i, link=33 if i["name"] == "steps" else None) for i in second["inputs"]]
+    sg["nodes"].append(second)
+    sg["links"].append(_link(33, -10, 2, 4, 5))
+    write = {"op": "set_widget_in_definition", "definition_id": OUTER, "node_id": 4, "input": "steps", "value": 33}
+    with pytest.raises(ValueError, match=r"would not change the run.*node_id=1 input='steps'"):
+        _edit(_wf(definitions=[sg]), oi, write)
+    # one of two instances runs the definition's value: written, with a note
+    both = _wf(_instance(1), _instance(2, (5,)), definitions=[sg])
+    assert "NOTE" in _edit(both, oi, write)[0]
 
 
 async def test_inspect_names_the_instance_values(oi, monkeypatch):

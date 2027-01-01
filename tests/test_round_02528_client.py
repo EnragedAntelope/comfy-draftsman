@@ -147,6 +147,21 @@ async def test_object_info_is_read_again_after_a_restart(client, monkeypatch):
 
 
 @respx.mock
+async def test_a_restart_while_the_schemas_are_read_is_noticed(client, monkeypatch):
+    monkeypatch.setattr(client_module, "_BOOT_CHECK_S", 0.0)
+    boot = {"server_boot_id": "one"}
+    respx.get(f"{BASE}/api/features").mock(side_effect=lambda _r: httpx.Response(200, json=boot))
+
+    def schemas(_request):
+        boot["server_boot_id"] = "two"  # gone again before anything else is asked
+        return httpx.Response(200, json={"Old": {}} if route.call_count == 0 else {"New": {}})
+
+    route = respx.get(f"{BASE}/api/object_info").mock(side_effect=schemas)
+    assert await client.get_object_info() == {"Old": {}}
+    assert await client.get_object_info() == {"New": {}}
+
+
+@respx.mock
 async def test_a_comfyui_without_a_boot_id_is_asked_once(client, monkeypatch):
     monkeypatch.setattr(client_module, "_BOOT_CHECK_S", 0.0)
     features = respx.get(f"{BASE}/api/features").mock(return_value=httpx.Response(200, json={"max_upload_size": 1}))

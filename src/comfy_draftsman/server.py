@@ -51,7 +51,7 @@ from .graph.lorabase import lora_targets, training_base, variant_mismatch
 from .graph.model import NOTE_TYPES, PRIMITIVE_TYPE, VIRTUAL_TYPES, Workflow
 from .graph.port import port_workflow as port_engine
 from .graph.spend import api_nodes
-from .graph.subgraph import HostWidget, fill_holes, flatten, host_widgets, input_targets
+from .graph.subgraph import HostWidget, fill_holes, flatten, held_at, host_widgets, input_targets
 from .graph.validate import (
     check_primitive_value,
     check_widget_value,
@@ -2162,29 +2162,13 @@ def _instance_value(host: HostWidget, node_id: int, op: dict[str, Any], object_i
 def _definition_write_note(wf: Workflow, def_id: str, inner_id: int, widget: str, forced: bool) -> str:
     """A definition's widget is only a default where an instance holds its own value.
     Refuse a write that no run would see; note one that only some instances see."""
-    defs = wf.subgraph_defs()
-    holding: list[tuple[int, str]] = []
-    others = 0
-    nested = 0
-    for node in wf.nodes.values():
-        if node.type != def_id:
-            continue
-        values = node.widgets_values if isinstance(node.widgets_values, list) else []
-        layout = host_widgets(defs[def_id], defs, node.properties)
-        name = next((
-            h.name for h, v in zip(layout, values, strict=False)
-            if h is not None and v is not None and h.inner_id == inner_id and h.widget == widget
-        ), None)
-        if name is None:
-            others += 1
-        else:
-            holding.append((node.id, name))
-    for sg in defs.values():
-        nested += sum(raw.get("type") == def_id for raw in sg.get("nodes") or [])
+    instances = [node.id for node in wf.nodes.values() if node.type == def_id]
+    holding = [at for nid in instances if (at := held_at(wf, f"{nid}:{inner_id}", widget)) is not None]
     if not holding:
         return ""
+    nested = any(raw.get("type") == def_id for sg in wf.subgraph_defs().values() for raw in sg.get("nodes") or [])
     ops = ", ".join(f"node_id={nid} input={name!r}" for nid, name in holding[:4])
-    if not others and not nested and not forced:
+    if len(holding) == len(instances) and not nested and not forced:
         raise ValueError(
             f"this would not change the run: the subgraph node holds its own value for #{inner_id}.{widget}, "
             f"and that one runs, here and in the browser. Use set_widget with {ops} "

@@ -1585,16 +1585,18 @@ class Workflow:
         """Roll the seeds a subgraph instance holds, except the inputs in ``fed``. As in
         the browser, the instance has the value and the inner widget's
         control_after_generate has the mode."""
-        from .subgraph import host_widgets
+        from .subgraph import host_position, host_widgets
 
         if not isinstance(node.widgets_values, list):
             return False
         changed = False
-        for i, host in enumerate(host_widgets(defs[node.type], defs, node.properties)):
+        layout = host_widgets(defs[node.type], defs, node.properties)
+        skip = {host_position(layout, name) for name in fed}
+        for i, host in enumerate(layout):
             if host is None or i >= len(node.widgets_values) or host.node.get("type") not in object_info:
                 continue
             old, saved = node.widgets_values[i], host.node.get("widgets_values")
-            if host.name in fed or not isinstance(old, int) or isinstance(old, bool) or not isinstance(saved, list):
+            if i in skip or not isinstance(old, int) or isinstance(old, bool) or not isinstance(saved, list):
                 continue
             kind = str(host.node["type"])
             sockets = {str(slot.get("name")) for slot in host.node.get("inputs") or []}
