@@ -122,7 +122,7 @@ class ComfyClient:
         boot = None
         if (
             self._object_info is not None and not refresh
-            and self._boot_id and time.monotonic() - self._boot_checked > _BOOT_CHECK_S
+            and self._boot_id and time.monotonic() - self._boot_checked >= _BOOT_CHECK_S
         ):
             # a restart is when packs are added and updated: the cache is then wrong
             boot = await self._server_boot()
